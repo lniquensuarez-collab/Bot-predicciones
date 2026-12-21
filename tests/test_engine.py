@@ -23,24 +23,54 @@ def sinteticos(codigo, n=700, seed=0, c0=0.30, ha0=0.20):
         h, a = rng.choice(10, 2, replace=False)
         gl = rng.poisson(np.exp(c0 + ha0 + att[h] - dfn[a]))
         gv = rng.poisson(np.exp(c0 + att[a] - dfn[h]))
+        sot_l = float(rng.poisson(max(1.0, 3.8 * np.exp(att[h] - dfn[a]))))
+        sot_v = float(rng.poisson(max(1.0, 3.0 * np.exp(att[a] - dfn[h]))))
         f = (base + pd.Timedelta(days=int(k * 0.9))).strftime("%Y-%m-%d")
         filas.append(dict(id=f"{codigo}:{k}", tipo="club", competicion=codigo, temporada="2526", fecha=f,
                           local=eq[h], visita=eq[a], goles_l=int(gl), goles_v=int(gv),
-                          tiros_p_l=float(rng.poisson(4)), tiros_p_v=float(rng.poisson(3)),
+                          tiros_p_l=sot_l, tiros_p_v=sot_v,
                           corners_l=float(rng.poisson(5)), corners_v=float(rng.poisson(4)),
                           faltas_l=float(rng.poisson(11)), faltas_v=float(rng.poisson(12)),
                           amarillas_l=float(rng.poisson(1.8)), amarillas_v=float(rng.poisson(2.1)),
                           rojas_l=float(rng.poisson(.05)), rojas_v=float(rng.poisson(.06)),
-                          cuota_l=2.1, cuota_e=3.3, cuota_v=3.4))
+                          cuota_l=2.1, cuota_e=3.3, cuota_v=3.4,
+                          arbitro="Ref_Severo" if k % 2 == 0 else "Ref_Suave"))
     return filas
 
 
 def test_catalogo():
-    assert {c["codigo"] for c in LIGAS.values()} == {"E0", "E1", "D1", "SP1", "I1", "BRA", "ARG", "JPN", "CHN", "USA"}
-    assert all(c["fuente"] in ("csv", "xlsx") for c in LIGAS.values())
+    assert {c["codigo"] for c in LIGAS.values()} == {
+        "E0", "E1", "D1", "SP1", "I1", "F1", "P1", "N1", "B1", "T1", "SC0", "G1",
+        "PER", "BRA", "ARG", "JPN", "CHN", "USA",
+    }
+    assert all(c["fuente"] in ("csv", "xlsx", "espn") for c in LIGAS.values())
 
 
 def test_parsers():
+    # JSON de ESPN para Perú Liga 1 (per.1)
+    ev_peru = [{
+        "date": "2025-05-10T20:00Z",
+        "competitions": [{
+            "date": "2025-05-10T20:00Z",
+            "status": {"type": {"completed": True, "state": "post"}},
+            "competitors": [
+                {"homeAway": "home", "team": {"name": "Universitario de Deportes"}, "score": "2",
+                 "statistics": [{"name": "shotsOnTarget", "displayValue": "6"},
+                                {"name": "totalShots", "displayValue": "14"},
+                                {"name": "wonCorners", "displayValue": "7"},
+                                {"name": "foulsCommitted", "displayValue": "12"},
+                                {"name": "yellowCards", "displayValue": "2"}]},
+                {"homeAway": "away", "team": {"name": "Alianza Lima"}, "score": "1",
+                 "statistics": [{"name": "shotsOnTarget", "displayValue": "3"},
+                                {"name": "totalShots", "displayValue": "8"},
+                                {"name": "wonCorners", "displayValue": "4"},
+                                {"name": "foulsCommitted", "displayValue": "15"},
+                                {"name": "yellowCards", "displayValue": "3"}]},
+            ],
+        }],
+    }]
+    f_per = data_bot._filas_espn_eventos(ev_peru, "PER")
+    assert len(f_per) == 1 and f_per[0]["local"] == "Universitario" and f_per[0]["xg_l"] > f_per[0]["xg_v"]
     # CSV estilo /mmz4281/
     csv = pd.DataFrame({"Date": ["15/08/2025", "16/08/2025"], "HomeTeam": ["A", "C"], "AwayTeam": ["B", "D"],
                         "FTHG": [2, 0], "FTAG": [1, 0], "FTR": ["H", "D"], "HST": [5, 3], "HC": [6, 4],
@@ -61,9 +91,13 @@ def test_parsers():
     # Sin columna Res: se calcula
     assert data_bot.filas_xlsx(x.drop(columns="Res"), "BRA", 10)[2]["resultado"] == "A"
     # Lectura real de xlsx (si hay openpyxl)
-    buf = io.BytesIO()
-    x.to_excel(buf, index=False)
-    assert len(data_bot.filas_xlsx(pd.read_excel(io.BytesIO(buf.getvalue())), "BRA", 10)) == 3
+    try:
+        import openpyxl  # noqa: F401
+        buf = io.BytesIO()
+        x.to_excel(buf, index=False)
+        assert len(data_bot.filas_xlsx(pd.read_excel(io.BytesIO(buf.getvalue())), "BRA", 10)) == 3
+    except ImportError:
+        pass
 
 
 def test_migracion_y_capacidades():
@@ -111,10 +145,18 @@ def test_motor():
         e = EloSystem()
         e.update("A", "B", 3, 0)
         assert e.rating("A") > 1500 > e.rating("B")
+        r_prev = e.rating("A")
+        e.regresion_temporada(0.82)
+        assert 1500 < e.rating("A") < r_prev
         assert abs(esperado_a_1x2(0.7).sum() - 1) < 1e-12
+        # Verifica método Power para desmargenar cuotas
+        p_mkt = db.desmargenar_cuotas([1.5, 4.0, 6.5])
+        assert abs(p_mkt.sum() - 1.0) < 1e-12 and p_mkt[0] > 0.60
 
         feats, est = construir_features(df)
         assert feats["n_prev"].iloc[0] == 0 and feats["elo_diff"].iloc[0] == 0
+        assert "xg_diff" in feats.columns and "xga_diff" in feats.columns
+        assert not np.isnan(est.resumen_xg("T1_Eq1")["xGF"])
         db.guardar_elo(con, "T1", est.elo.ratings, est.n)
 
         fun, p0, _, _ = md.preparar_dc(df, df["Date"].max(), 365)
@@ -123,6 +165,12 @@ def test_motor():
 
         # El nivel de goles debe coincidir con los datos (verifica el intercepto)
         dc, lr = md.entrenar_produccion(df, feats, 10_000)
+        # Verifica warm-start en ajustar_dc
+        dc_ws = md.ajustar_dc(df, df["Date"].max() + pd.Timedelta(days=1), 10_000, p0_prev=dc)
+        assert abs(dc_ws["c"] - dc["c"]) < 1e-4
+        # Verifica no-negatividad de la matriz en escenarios extremos
+        M_ext = md.matriz(4.5, 4.5, 0.3)
+        assert (M_ext >= 0).all() and abs(M_ext.sum() - 1.0) < 1e-12
         tasas = [md.tasas_dc(dc, h, a) for h, a in zip(df["HomeTeam"], df["AwayTeam"])]
         assert abs(np.mean([t[0] for t in tasas]) / df["FTHG"].mean() - 1) < 0.08
         assert abs(np.mean([t[1] for t in tasas]) / df["FTAG"].mean() - 1) < 0.08
@@ -132,6 +180,87 @@ def test_motor():
         assert abs(md.probs_1x2(M).sum() - 1) < 1e-9 and md.tasas_dc(dc, "T1_Eq1", "T1_Eq2", True)[0] < lam
         p_lr = md.predecir_lr(lr, pd.DataFrame([est.features("T1_Eq1", "T1_Eq2", df["Date"].max())])[FEATS])
         assert abs(p_lr.sum() - 1) < 1e-9
+        # Verifica resumen de selecciones de bajo riesgo (2 a 3 opciones de distintas categorías)
+        mk = md.mercados_goles(M)
+        s_1x2_test = np.tile(md.probs_1x2(M), (50, 1))
+        picks = md.selecciones_bajo_riesgo("T1_Eq1", "T1_Eq2", md.probs_1x2(M), s_1x2_test, mk, [mk] * 50)
+        assert 2 <= len(picks) <= 3 and all(p["Probabilidad"] >= 0.58 for p in picks)
+        # Cuando hay claro favorito (>=72%), debe priorizar victoria directa ('Gana ...') y nunca sugerir '12'
+        p_fav = np.array([0.788, 0.122, 0.090])
+        picks_fav = md.selecciones_bajo_riesgo("Benfica", "Alverca", p_fav, np.tile(p_fav, (50, 1)), mk, [mk] * 50)
+        res_fav = [p["Selección"] for p in picks_fav if p["Categoría"] == "Resultado"]
+        assert res_fav == ["Gana Benfica"]
+
+        # Verifica las 6 mejoras de apostador (asiáticos/DNB, Kelly/EV, consenso/trampa, árbitro, escáner, backtest financiero)
+        asi = md.mercados_asiaticos(M, md.probs_1x2(M), "T1_Eq1", "T1_Eq2")
+        assert "T1_Eq1 DNB (AH 0.0)" in asi["handicap"].index and "Over 2 goles (asiático)" in asi["goles"].index
+        kelly = md.calcular_kelly_ev(0.60, 0.55, 1.90)
+        assert kelly["EV %"] > 10.0 and kelly["Stake Kelly 1/4 %"] > 0.0 and "Valor" in kelly["Señal"]
+        cons_ok = md.diagnosticar_consenso([0.50, 0.28, 0.22], [0.49, 0.28, 0.23], [0.51, 0.27, 0.22], 25, 25)
+        cons_trampa = md.diagnosticar_consenso([0.60, 0.20, 0.20], [0.35, 0.30, 0.35], [0.40, 0.25, 0.35], 25, 25)
+        assert not cons_ok["es_trampa"] and cons_trampa["es_trampa"]
+        assert "Ref_Severo" in est.arbitros_disponibles()
+        f_arb = est.factor_arbitro("Ref_Severo")
+        assert f_arb["partidos"] > 10 and 0.65 <= f_arb["amarillas"] <= 1.50
+        scan = md.escanear_jornada([("T1_Eq1", "T1_Eq2"), ("T1_Eq3", "T1_Eq4")],
+                                   {"estado": est, "dc": dc, "lr": lr, "df": df}, df["Date"].max())
+        assert len(scan["ranking"]) == 2 and scan["combinada"] is not None
+        # Verifica búsqueda de partidos del día y escaneo multiliga (Doble + Triple)
+        assert data_bot._emparejar_equipo("Manchester United", ["Man United", "Arsenal"]) == "Man United"
+        f_muestra = df["Date"].iloc[-1].strftime("%Y-%m-%d")
+        partidos_dia = data_bot.buscar_partidos_del_dia(con, f_muestra, ["🇹🇷 Turquía · Süper Lig"], ventana_dias=5)
+        assert len(partidos_dia) >= 1 and partidos_dia[0]["codigo"] == "T1"
+        scan_multi = md.escanear_jornada(
+            [{"liga": "Turquía", "codigo": "T1", "local": "T1_Eq1", "visita": "T1_Eq2"},
+             {"liga": "Turquía", "codigo": "T1", "local": "T1_Eq3", "visita": "T1_Eq4"},
+             {"liga": "🇪🇺 UEFA Champions League", "codigo": "T1", "codigo_a": "EXT",
+              "local": "T1_Eq5", "visita": "Shakhtar Donetsk", "elo_ext_a": 1485}],
+            {"T1": {"estado": est, "dc": dc, "lr": lr, "df": df}},
+            df["Date"].max(),
+        )
+        assert scan_multi["combinada"] is not None and scan_multi["triple"] is not None
+        assert scan_multi["picante"] is not None and scan_multi["picante"]["Cuota justa combinada"] >= 5.0
+        res_int = data_bot.resolver_equipo_internacional("Red Bull Salzburg", {"T1": ["T1_Eq1"]})
+        assert res_int["invitado"] and res_int["equipo"] == "RB Salzburg" and res_int["elo_ext"] > 1400
+        # Factor Altura Perú (Cusco 3400 msnm vs Lima 150 msnm) y Pago Anticipado (+2 goles Betano/Betsafe)
+        alt_cusco = md.ajuste_altura_peru("Cusco FC", "Alianza Lima")
+        alt_duelo = md.ajuste_altura_peru("Cienciano", "Cusco FC")
+        assert alt_cusco["activo"] and alt_cusco["mult_h"] > 1.05 and alt_cusco["mult_a"] < 0.92
+        assert alt_duelo["activo"] and alt_duelo["mult_h"] < 1.0 and alt_duelo["mult_a"] > 1.0
+        pa_2g = md.beneficio_pago_anticipado_2g(M, md.probs_1x2(M))
+        assert pa_2g["prob_h_pa"] > md.probs_1x2(M)[0] and pa_2g["bono_h_pp"] > 0.0
+
+        # Selecciones FIFA: Ranking FIFA, Altura (Bolivia en El Alto vs selección de llano), Mata-Mata y CSV internacional
+        ctx_bol = md.ajuste_contexto_seleccion("Bolivia", "Venezuela",
+                                               torneo_nombre="🌎 Eliminatorias CONMEBOL", fase="Grupos", neutral=False)
+        assert ctx_bol["activo"] and ctx_bol["msnm_h"] >= 3600 and ctx_bol["mult_h"] > 1.05
+        ctx_mm = md.ajuste_contexto_seleccion("Argentina", "France",
+                                              torneo_nombre="🏆 Copa del Mundo FIFA", fase="Mata-Mata (Final)", neutral=True)
+        assert ctx_mm["activo"] and ctx_mm["es_matamata"] and ctx_mm["mult_tarj"] > 1.05
+        mm_prob = md.probabilidad_clasificacion_matamata(md.probs_1x2(M), "Argentina", "France")
+        assert abs(mm_prob["clasifica_h"] + mm_prob["clasifica_a"] - 1.0) < 1e-6
+        df_fifa_mock = pd.DataFrame({
+            "date": ["2025-10-15", "2025-11-18"],
+            "home_team": ["Argentina", "Bolivia"],
+            "away_team": ["Peru", "Brazil"],
+            "home_score": [2, 1],
+            "away_score": [0, 0],
+            "tournament": ["FIFA World Cup qualification", "FIFA World Cup qualification"],
+        })
+        filas_f = data_bot._filas_fifa_csv(df_fifa_mock, anios=4)
+        assert len(filas_f) == 2 and filas_f[0]["competicion"] == "FIFA" and filas_f[0]["tiros_p_l"] >= 2
+
+        # Nuevas features (Momentum, Dominio Territorial, H2H, Volatilidad), Fusión Bayesiana y Bitácora (Pick Tracker)
+        for col_f in ("elo_mean", "dom_diff", "luck_xg_diff", "volatilidad_goles", "momentum_diff", "h2h_diff"):
+            assert col_f in feats.columns, f"Falta feature {col_f}"
+        bay_res = md.actualizar_prob_bayesiana_mercado([0.55, 0.25, 0.20], [0.48, 0.28, 0.24], n_h=25, n_a=25, spread_pp=4.0)
+        assert abs(bay_res["p_post"].sum() - 1.0) < 1e-6 and 0.48 < bay_res["p_post"][0] < 0.55
+        db.registrar_apuesta(con, "2026-11-20", "PER", "Universitario vs Alianza Lima", "Gana Universitario",
+                             cuota=2.10, prob_modelo=55.0, stake_unidades=2.0, casa="Betano", estado="Ganada")
+        db.registrar_apuesta(con, "2026-11-21", "E0", "Arsenal vs Chelsea", "Over 2.5 goles",
+                             cuota=1.90, prob_modelo=58.0, stake_unidades=1.0, casa="Betsafe", estado="Pendiente")
+        r_bit = db.resumen_bitacora(con)
+        assert r_bit["total"] == 2 and r_bit["resueltas"] == 1 and abs(r_bit["ganancia_neta_u"] - 2.20) < 1e-6
 
         # Modo europeo entre ligas
         df2 = db.cargar_partidos("T2", con)
@@ -157,6 +286,8 @@ def test_motor():
         for k in ["base", "elo", "dc", "lr", "ens"]:
             assert 0.5 < bt.metricas(R[k], R["y"])["Log Loss"] < 1.6, k
         assert len(bt.tabla_calibracion(R["ens"], R["y"])) > 3
+        sim_fin = bt.simular_apuestas(R["ens"], R["cuotas"], R["y"], ev_min=0.01, prob_min=0.45)
+        assert "Yield / ROI %" in sim_fin["resumen"] and len(sim_fin["curva"]) >= 1
         con.close()
 
 
@@ -167,7 +298,11 @@ def test_ingesta_simulada():
     x = pd.DataFrame({"Season": [2026], "Date": pd.to_datetime(["2026-04-12"]), "Home": ["Y"], "Away": ["Z"],
                       "HG": [2], "AG": [2], "Res": ["D"]})
     buf = io.BytesIO()
-    x.to_excel(buf, index=False)
+    orig_read_excel = pd.read_excel
+    try:
+        x.to_excel(buf, index=False)
+    except ImportError:
+        pd.read_excel = lambda *_a, **_k: x.copy()
     original = data_bot._descargar
     data_bot._descargar = lambda url: buf.getvalue() if url.endswith(".xlsx") else csv.encode("latin-1")
     try:
@@ -175,13 +310,17 @@ def test_ingesta_simulada():
             con = db.conectar(Path(tmp) / "i.db")
             n, av = data_bot.ingestar_ligas(con, ["🇪🇸 España · La Liga", "🇧🇷 Brasil"], extra_temporadas=0)
             assert not av, av
-            assert n == 3                    # 2 temporadas CSV (misma fila → 2 ids distintos? no: mismo id) + 1 xlsx
+            assert n == 3                    # 2 temporadas CSV + 1 xlsx
             con.close()
     finally:
         data_bot._descargar = original
+        pd.read_excel = orig_read_excel
 
 
 if __name__ == "__main__":
+    import sys
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     for t in (test_catalogo, test_parsers, test_migracion_y_capacidades, test_motor, test_ingesta_simulada):
         t()
         print("✅", t.__name__)
