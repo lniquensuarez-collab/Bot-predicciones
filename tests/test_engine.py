@@ -70,7 +70,7 @@ def test_parsers():
         }],
     }]
     f_per = data_bot._filas_espn_eventos(ev_peru, "PER")
-    assert len(f_per) == 1 and f_per[0]["local"] == "Universitario" and f_per[0]["xg_l"] > f_per[0]["xg_v"]
+    assert len(f_per) == 1 and f_per[0]["local"] == "Universitario" and f_per[0]["xg_l"] is None
     # CSV estilo /mmz4281/
     csv = pd.DataFrame({"Date": ["15/08/2025", "16/08/2025"], "HomeTeam": ["A", "C"], "AwayTeam": ["B", "D"],
                         "FTHG": [2, 0], "FTAG": [1, 0], "FTR": ["H", "D"], "HST": [5, 3], "HC": [6, 4],
@@ -156,7 +156,7 @@ def test_motor():
         feats, est = construir_features(df)
         assert feats["n_prev"].iloc[0] == 0 and feats["elo_diff"].iloc[0] == 0
         assert "xg_diff" in feats.columns and "xga_diff" in feats.columns
-        assert not np.isnan(est.resumen_xg("T1_Eq1")["xGF"])
+        assert np.isnan(est.resumen_xg("T1_Eq1")["xGF"])
         db.guardar_elo(con, "T1", est.elo.ratings, est.n)
 
         fun, p0, _, _ = md.preparar_dc(df, df["Date"].max(), 365)
@@ -204,7 +204,7 @@ def test_motor():
         assert f_arb["partidos"] > 10 and 0.65 <= f_arb["amarillas"] <= 1.50
         scan = md.escanear_jornada([("T1_Eq1", "T1_Eq2"), ("T1_Eq3", "T1_Eq4")],
                                    {"estado": est, "dc": dc, "lr": lr, "df": df}, df["Date"].max())
-        assert len(scan["ranking"]) == 2 and scan["combinada"] is not None
+        assert len(scan["ranking"]) == 2
         # Verifica búsqueda de partidos del día y escaneo multiliga (Doble + Triple)
         assert data_bot._emparejar_equipo("Manchester United", ["Man United", "Arsenal"]) == "Man United"
         f_muestra = df["Date"].iloc[-1].strftime("%Y-%m-%d")
@@ -218,8 +218,9 @@ def test_motor():
             {"T1": {"estado": est, "dc": dc, "lr": lr, "df": df}},
             df["Date"].max(),
         )
-        assert scan_multi["combinada"] is not None and scan_multi["triple"] is not None
-        assert scan_multi["picante"] is not None and scan_multi["picante"]["Cuota justa combinada"] >= 5.0
+        if scan_multi["combinada"] is not None:
+            assert scan_multi["combinada"]["Probabilidad conjunta %"] > 0
+        assert scan_multi["picante"] is None and scan_multi["picantes"] == []
         res_int = data_bot.resolver_equipo_internacional("Red Bull Salzburg", {"T1": ["T1_Eq1"]})
         assert res_int["invitado"] and res_int["equipo"] == "RB Salzburg" and res_int["elo_ext"] > 1400
         # Factor Altura Perú (Cusco 3400 msnm vs Lima 150 msnm) y Pago Anticipado (+2 goles Betano/Betsafe)
@@ -227,8 +228,11 @@ def test_motor():
         alt_duelo = md.ajuste_altura_peru("Cienciano", "Cusco FC")
         assert alt_cusco["activo"] and alt_cusco["mult_h"] > 1.05 and alt_cusco["mult_a"] < 0.92
         assert alt_duelo["activo"] and alt_duelo["mult_h"] < 1.0 and alt_duelo["mult_a"] > 1.0
-        pa_2g = md.beneficio_pago_anticipado_2g(M, md.probs_1x2(M))
-        assert pa_2g["prob_h_pa"] > md.probs_1x2(M)[0] and pa_2g["bono_h_pp"] > 0.0
+        try:
+            md.beneficio_pago_anticipado_2g(M, md.probs_1x2(M))
+            assert False, "El pago anticipado no se puede inferir del marcador"
+        except NotImplementedError:
+            pass
 
         # Selecciones FIFA: Ranking FIFA, Altura (Bolivia en El Alto vs selección de llano), Mata-Mata y CSV internacional
         ctx_bol = md.ajuste_contexto_seleccion("Bolivia", "Venezuela",
@@ -237,7 +241,7 @@ def test_motor():
         ctx_mm = md.ajuste_contexto_seleccion("Argentina", "France",
                                               torneo_nombre="🏆 Copa del Mundo FIFA", fase="Mata-Mata (Final)", neutral=True)
         assert ctx_mm["activo"] and ctx_mm["es_matamata"] and ctx_mm["mult_tarj"] > 1.05
-        mm_prob = md.probabilidad_clasificacion_matamata(md.probs_1x2(M), "Argentina", "France")
+        mm_prob = md.probabilidad_clasificacion_matamata(md.probs_1x2(M), "Argentina", "France", lam, mu)
         assert abs(mm_prob["clasifica_h"] + mm_prob["clasifica_a"] - 1.0) < 1e-6
         df_fifa_mock = pd.DataFrame({
             "date": ["2025-10-15", "2025-11-18"],
@@ -248,7 +252,8 @@ def test_motor():
             "tournament": ["FIFA World Cup qualification", "FIFA World Cup qualification"],
         })
         filas_f = data_bot._filas_fifa_csv(df_fifa_mock, anios=4)
-        assert len(filas_f) == 2 and filas_f[0]["competicion"] == "FIFA" and filas_f[0]["tiros_p_l"] >= 2
+        assert len(filas_f) == 2 and filas_f[0]["competicion"] == "FIFA"
+        assert "tiros_p_l" not in filas_f[0] and "xg_l" not in filas_f[0]
 
         # Nuevas features (Momentum, Dominio Territorial, H2H, Volatilidad), Fusión Bayesiana y Bitácora (Pick Tracker)
         for col_f in ("elo_mean", "dom_diff", "luck_xg_diff", "volatilidad_goles", "momentum_diff", "h2h_diff"):

@@ -1,44 +1,49 @@
-# Ultimate AI V14 — Ligas de clubes (sin APIs, sin selecciones)
+# Ultimate AI V15
 
-URLs canónicas: `https://football-data.co.uk/mmz4281/2627/I1.csv` (CSV) y `https://football-data.co.uk/new/BRA.xlsx` (XLSX).
+Aplicación experimental de análisis probabilístico de fútbol con Streamlit, SQLite y fuentes públicas. Las probabilidades son estimaciones. La rentabilidad con dinero real no está demostrada.
 
-Fuente única: football-data.co.uk
+## Inicio
 
-| Liga | Archivo |
-|---|---|
-| Premier League, Championship, Bundesliga, La Liga, Serie A, Ligue 1, Primeira Liga, Süper Lig | CSV por temporada (`/mmz4281/<temporada>/<código>.csv`; por defecto las 2 últimas, hoy 2526 y 2627) |
-| Brasil, Argentina, Japón, China, EE. UU. | XLSX con todas las temporadas (`/new/<código>.xlsx`; se conservan los últimos N años) |
-
-```
-futbol_ai/
-├── app.py                 # Interfaz Streamlit
-├── engine/
-│   ├── config.py          # Catálogo de ligas y fuerza relativa entre ligas
-│   ├── db.py              # SQLite (data/futbol.db)
-│   ├── data_bot.py        # Ingesta CSV/XLSX -> SQLite
-│   ├── elo_system.py      # Elo
-│   ├── features.py        # EWMA / forma / descanso SIN fuga de información
-│   ├── models.py          # Dixon-Coles (con intercepto), clasificador, mercados, modo entre ligas
-│   └── backtest.py        # Walk-forward, Log Loss, Brier, calibración
-├── tests/test_engine.py   # Pruebas offline del motor: python -m tests.test_engine
-├── tests/test_app_smoke.py# Prueba de la interfaz con Streamlit simulado: python -m tests.test_app_smoke
-└── data/                  # futbol.db se crea sola
+```powershell
+python -m pip install -r requirements.txt
+python -m streamlit run app.py
 ```
 
-## Uso
-```
-pip install -r requirements.txt
+La primera ejecución intenta descargar historiales de clubes. En la pestaña Datos se pueden actualizar las ligas y descargar las selecciones. La aplicación necesita conexión para esas descargas.
+
+## Cambios de V15
+
+- Se dejan de fabricar xG, tiros, córners y tarjetas de selecciones a partir del resultado.
+- Los xG antiguos sin procedencia identificada se ignoran al cargar. Se conservan en SQLite.
+- Dixon-Coles se ajusta con goles observados. El xG observado puede participar en las variables históricas del clasificador.
+- El historial internacional conserva la neutralidad. Los registros antiguos de sede desconocida se tratan como neutrales hasta reimportarlos.
+- Las variables de un partido se calculan antes de incorporar cualquier resultado del mismo día.
+- Las consultas históricas utilizan datos anteriores al día elegido. Las futuras se limitan al día actual.
+- Los mercados de goles y resultados comparten una matriz ajustada a las probabilidades 1X2 del conjunto.
+- Los ajustes internacionales manuales son escenarios opcionales. La prórroga supone tasas proporcionales y penales 50/50.
+- Se desactivan el pago anticipado estimado, los importes automáticos de apuesta y la búsqueda de combinadas con cuota objetivo.
+- Los percentiles de simulación expresan sensibilidad a perturbaciones elegidas. No son intervalos de confianza validados.
+
+## Bases anteriores
+
+Haz una copia de seguridad de `data/futbol.db` antes de actualizar. La migración añade columnas sin borrar registros. Para recuperar xG observado y sedes internacionales, vuelve a descargar los historiales desde Datos. La cobertura depende de la fuente y temporada. Los xG sin procedencia seguirán ignorándose.
+
+Los datos de selecciones proceden de [international_results](https://github.com/martj42/international_results). Para clubes se utilizan [Football Data](https://football-data.co.uk/notes.txt), Understat cuando está disponible y calendarios/estadísticas públicas de ESPN para ciertas competiciones. La disponibilidad puede cambiar. Las estadísticas secundarias de clubes siguen siendo experimentales.
+
+## Validación
+
+```powershell
 python -m tests.test_engine
-streamlit run app.py
+python -m tests.test_app_smoke
+python -m unittest tests.test_v15
 ```
-Si vienes de la V13, empieza con una carpeta `data/` vacía (o borra `futbol.db`) para no arrastrar datos de selecciones.
 
-## Qué muestra la predicción según la liga
-El modo se decide con los datos reales de cada liga (no con una lista fija):
+Las pruebas funcionan sin red con datos sintéticos. El backtest de la aplicación compara modelos por bloques temporales mediante Log Loss, Brier y calibración. Las cuotas históricas pueden ser de cierre y no representar precios disponibles al momento de decisión. El ROI simulado no garantiza resultados futuros. Evalúa predicciones registradas antes de los partidos con cuotas y horas reales antes de extraer conclusiones económicas.
 
-| Liga | Salida |
-|---|---|
-| Brasil, Argentina, Japón, China, EE. UU. (sin estadísticas de partido) | Probabilidad de ganador + goles (esperados por equipo, total y Over/Under 1.5 / 2.5 / 3.5) |
-| Premier, Championship, Bundesliga, La Liga, Serie A, Ligue 1, Primeira Liga, Süper Lig | Análisis completo: comparación de modelos, mercados de goles, BTTS, doble oportunidad, marcadores, córners, tiros a puerta y **faltas y tarjetas por equipo** (amarillas, rojas, P(≥1 roja) y líneas Over) |
+## Organización
 
-Si vienes de una base `futbol.db` anterior, la app añade sola las columnas de faltas/tarjetas y vuelve a descargar los CSV europeos una vez.
+- `app.py` contiene la interfaz.
+- `engine/data_bot.py` y `engine/db.py` gestionan fuentes y persistencia.
+- `engine/features.py` y `engine/elo_system.py` construyen el estado histórico.
+- `engine/models.py` contiene los modelos y los mercados.
+- `engine/backtest.py` contiene la evaluación temporal.

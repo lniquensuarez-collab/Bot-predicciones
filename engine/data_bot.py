@@ -107,21 +107,8 @@ def _filas(d, codigo, temporada=None):
     refs = d["Referee"].tolist() if "Referee" in d.columns else [None] * len(d)
     cl, ce, cv = cuotas["l"].to_numpy(), cuotas["e"].to_numpy(), cuotas["v"].to_numpy()
 
-    # xG por partido: usa columna xGH/xGA si existe; si no y hay HST/AST, calcula xG de volumen de tiros calibrado
+    # Solo xG observado. Los tiros agregados no identifican la calidad de ocasión.
     xgh_arr, xga_arr = cols["xGH"].copy(), cols["xGA"].copy()
-    mask_sot = np.isnan(xgh_arr) & ~np.isnan(cols["HST"]) & ~np.isnan(cols["AST"])
-    if np.any(mask_sot):
-        hst_v, ast_v = cols["HST"], cols["AST"]
-        hs_r = np.maximum(np.where(np.isnan(cols["HS"]), hst_v * 2.6, cols["HS"]) - hst_v, 0.0)
-        as_r = np.maximum(np.where(np.isnan(cols["AS"]), ast_v * 2.6, cols["AS"]) - ast_v, 0.0)
-        hc_v = np.where(np.isnan(cols["HC"]), 5.0, cols["HC"])
-        ac_v = np.where(np.isnan(cols["AC"]), 4.5, cols["AC"])
-        raw_h = 0.28 * hst_v + 0.04 * hs_r + 0.015 * hc_v
-        raw_a = 0.28 * ast_v + 0.04 * as_r + 0.015 * ac_v
-        esc_h = float(np.mean(fthg) / max(float(np.nanmean(raw_h)), 1e-6))
-        esc_a = float(np.mean(ftag) / max(float(np.nanmean(raw_a)), 1e-6))
-        xgh_arr[mask_sot] = np.round(raw_h[mask_sot] * esc_h, 3)
-        xga_arr[mask_sot] = np.round(raw_a[mask_sot] * esc_a, 3)
 
     def _txt(v):
         if v is None or (isinstance(v, float) and np.isnan(v)):
@@ -145,7 +132,8 @@ def _filas(d, codigo, temporada=None):
             rojas_l=_num(cols["HR"][i]), rojas_v=_num(cols["AR"][i]),
             cuota_l=_num(cl[i]), cuota_e=_num(ce[i]), cuota_v=_num(cv[i]),
             arbitro=_txt(refs[i]),
-            xg_l=_num(xgh_arr[i]), xg_v=_num(xga_arr[i])))
+            xg_l=_num(xgh_arr[i]), xg_v=_num(xga_arr[i]),
+            fuente_xg="proveedor" if np.isfinite(xgh_arr[i]) and np.isfinite(xga_arr[i]) else None))
     return filas
 
 
@@ -189,11 +177,11 @@ def _enriquecer_xg_understat(filas, codigo, temporada):
             a_db = _emparejar_equipo((m.get("a") or {}).get("title"), equipos_set)
             if h_db and a_db:
                 mapa_xg[(f_str, h_db, a_db)] = (round(xg_h, 3), round(xg_a, 3))
-                mapa_xg[(h_db, a_db)] = (round(xg_h, 3), round(xg_a, 3))
         for f in filas:
-            par = mapa_xg.get((f["fecha"], f["local"], f["visita"])) or mapa_xg.get((f["local"], f["visita"]))
+            par = mapa_xg.get((f["fecha"], f["local"], f["visita"]))
             if par:
                 f["xg_l"], f["xg_v"] = par
+                f["fuente_xg"] = "understat"
     except Exception:
         pass
 
@@ -246,15 +234,7 @@ def _filas_espn_eventos(eventos, codigo):
 
         sot_l = _stat(c_h, "shotsOnTarget", "shotsOnGoal")
         sot_v = _stat(c_a, "shotsOnTarget", "shotsOnGoal")
-        sh_l = _stat(c_h, "totalShots", "shots")
-        sh_v = _stat(c_a, "totalShots", "shots")
-        xg_l, xg_v = None, None
-        if sot_l is not None and sot_v is not None:
-            fuera_l = max(0.0, (sh_l - sot_l)) if sh_l is not None else sot_l * 1.4
-            fuera_v = max(0.0, (sh_v - sot_v)) if sh_v is not None else sot_v * 1.4
-            xg_l = round(0.28 * sot_l + 0.04 * fuera_l + 0.12 * int(gl), 3)
-            xg_v = round(0.28 * sot_v + 0.04 * fuera_v + 0.12 * int(gv), 3)
-
+        xg_l, xg_v = None, None  # ESPN no proporciona xG en estos eventos.
         out.append({
             "id": f"{codigo}:{f_raw}:{h}:{a}",
             "tipo": "club",
@@ -403,9 +383,7 @@ def ingestar_ligas(con, nombres, extra_temporadas=0, anios_xlsx=3, progreso=None
     return n, avisos
 
 def _filas_fifa_csv(df, anios=4):
-    """Convierte el repositorio abierto de resultados internacionales FIFA (martj42/international_results)
-    al esquema SQLite bajo competicion='FIFA' y tipo='seleccion', calibrando estadísticas de tiros, xG,
-    córners, faltas y tarjetas según el marcador, jerarquía FIFA y rigor del torneo."""
+    """Importa únicamente observaciones del historial internacional."""
     req = {"date", "home_team", "away_team", "home_score", "away_score"}
     if not req <= set(df.columns):
         return []
@@ -428,34 +406,8 @@ def _filas_fifa_csv(df, anios=4):
         f_iso = r["date_dt"].strftime("%Y-%m-%d")
         temp = str(r["date_dt"].year)
         torneo = str(r.get("tournament") or "Friendly").strip()
-        t_low = torneo.lower()
-
-        if "friendly" in t_low:
-            cat_torneo = "Torneo: Amistoso FIFA"
-            f_rigor = 0.72
-        elif any(k in t_low for k in ("world cup", "copa am", "euro", "african cup", "asian cup", "gold cup")):
-            cat_torneo = "Torneo: Fase Final / Eliminatoria"
-            f_rigor = 1.15
-        else:
-            cat_torneo = "Torneo: Nations League / Clasificatoria"
-            f_rigor = 1.00
-
-        rk_h = float(RANKING_FIFA_PUNTOS.get(h, 1420))
-        rk_a = float(RANKING_FIFA_PUNTOS.get(a, 1420))
-        vent_h = np.clip((rk_h - rk_a) / 250.0, -1.2, 1.2)
-
-        sot_l = round(max(float(gl), 2.8 + 1.35 * gl + 0.65 * max(0.0, vent_h)), 1)
-        sot_v = round(max(float(gv), 2.3 + 1.35 * gv + 0.65 * max(0.0, -vent_h)), 1)
-        xg_l = round(0.32 * sot_l + 0.14 * gl, 3)
-        xg_v = round(0.32 * sot_v + 0.14 * gv, 3)
-        cor_l = round(max(1.0, 4.4 + 0.65 * gl + 0.8 * max(0.0, vent_h)), 1)
-        cor_v = round(max(1.0, 3.8 + 0.65 * gv + 0.8 * max(0.0, -vent_h)), 1)
-        fal_l = round(11.5 * f_rigor + 0.4 * gv, 1)
-        fal_v = round(12.2 * f_rigor + 0.4 * gl, 1)
-        ama_l = round(max(0.0, (1.65 + 0.15 * gv) * f_rigor), 1)
-        ama_v = round(max(0.0, (1.85 + 0.15 * gl) * f_rigor), 1)
-        roj_l = 1.0 if (f_rigor > 1.05 and (gl + gv) >= 5 and gl < gv) else 0.0
-        roj_v = 1.0 if (f_rigor > 1.05 and (gl + gv) >= 5 and gv < gl) else 0.0
+        neutral_raw = str(r.get("neutral", "")).strip().lower()
+        neutral = 1 if neutral_raw in ("true", "1", "1.0") else (0 if neutral_raw in ("false", "0", "0.0") else None)
 
         out.append({
             "id": f"FIFA:{f_iso}:{h}:{a}",
@@ -467,22 +419,11 @@ def _filas_fifa_csv(df, anios=4):
             "visita": a,
             "goles_l": gl,
             "goles_v": gv,
-            "tiros_p_l": sot_l,
-            "tiros_p_v": sot_v,
-            "corners_l": cor_l,
-            "corners_v": cor_v,
-            "faltas_l": fal_l,
-            "faltas_v": fal_v,
-            "amarillas_l": ama_l,
-            "amarillas_v": ama_v,
-            "rojas_l": roj_l,
-            "rojas_v": roj_v,
+            "neutral": neutral,
+            "torneo": torneo,
             "cuota_l": None,
             "cuota_e": None,
             "cuota_v": None,
-            "arbitro": cat_torneo,
-            "xg_l": xg_l,
-            "xg_v": xg_v,
         })
     return out
 

@@ -50,8 +50,8 @@ class EloSystem:
     def prob_1x2(self, h, a, neutral=False, tasa_empate=0.27):
         return esperado_a_1x2(self.esperado(h, a, neutral), tasa_empate=tasa_empate)
 
-    def update(self, h, a, goles_l, goles_v, xg_l=None, xg_v=None, peso_xg=0.30):
-        e = self.esperado(h, a)
+    def update(self, h, a, goles_l, goles_v, xg_l=None, xg_v=None, peso_xg=0.30, neutral=False):
+        e = self.esperado(h, a, neutral=neutral)
         w_gol = 1.0 if goles_l > goles_v else (0.5 if goles_l == goles_v else 0.0)
         dif_gol = abs(float(goles_l) - float(goles_v))
         if (xg_l is not None and xg_v is not None

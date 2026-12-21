@@ -30,7 +30,7 @@ ETIQ = {"H": 0, "D": 1, "A": 2}
 
 
 # ----------------------------- Dixon-Coles -----------------------------------
-def preparar_dc(df, fecha_ref, half_life, reg=0.5, peso_xg=0.35):
+def preparar_dc(df, fecha_ref, half_life, reg=0.5, peso_xg=0.0):
     """Función objetivo (valor + gradiente analítico). Parámetros: ataque(n), defensa(n), ventaja local,
     rho (marcadores bajos) y c (intercepto = nivel de goles de la liga).
     Si existen xGH/xGA post-partido, suaviza los goles observados (65% goles + 35% xG) para reducir el factor suerte."""
@@ -56,44 +56,53 @@ def preparar_dc(df, fecha_ref, half_life, reg=0.5, peso_xg=0.35):
     else:
         x, y = x_gol, y_gol
 
+    localia = (1.0 - d["neutral"].fillna(0).to_numpy(float)) if "neutral" in d else np.ones(len(d))
     lgx, lgy = gammaln(x + 1), gammaln(y + 1)
 
     def fun(p):
         att = p[:n] - p[:n].mean()
         dfn = p[n:2 * n] - p[n:2 * n].mean()
         ha, rho, c = p[2 * n], p[2 * n + 1], p[2 * n + 2]
-        lam = np.exp(c + ha + att[hi] - dfn[ai])
+        lam = np.exp(c + ha * localia + att[hi] - dfn[ai])
         mu = np.exp(c + att[ai] - dfn[hi])
         tau = np.ones_like(lam)
         tau[m00] = 1 - lam[m00] * mu[m00] * rho
         tau[m01] = 1 + lam[m01] * rho
         tau[m10] = 1 + mu[m10] * rho
         tau[m11] = 1 - rho
-        tau = np.clip(tau, 1e-6, None)
-        ll = np.log(tau) + x * np.log(lam) - lam - lgx + y * np.log(mu) - mu - lgy
+        # Extensión diferenciable de log(tau) fuera del dominio válido.
+        eps = 1e-4
+        segura = np.maximum(tau, eps)
+        z = np.minimum((tau - eps) / eps, 0.0)
+        log_tau = np.log(segura) + z - 0.5 * z**2
+        inv_tau = np.where(tau >= eps, 1.0 / segura, (1.0 - z) / eps)
+        ll = log_tau + x * np.log(lam) - lam - lgx + y * np.log(mu) - mu - lgy
         val = -(w * ll).sum() + reg * (att @ att + dfn @ dfn)
 
         tl, tm, tr = np.zeros_like(lam), np.zeros_like(lam), np.zeros_like(lam)
-        tl[m00] = -lam[m00] * mu[m00] * rho / tau[m00]
+        tl[m00] = -lam[m00] * mu[m00] * rho * inv_tau[m00]
         tm[m00] = tl[m00]
-        tr[m00] = -lam[m00] * mu[m00] / tau[m00]
-        tl[m01] = lam[m01] * rho / tau[m01]
-        tr[m01] = lam[m01] / tau[m01]
-        tm[m10] = mu[m10] * rho / tau[m10]
-        tr[m10] = mu[m10] / tau[m10]
-        tr[m11] = -1 / tau[m11]
+        tr[m00] = -lam[m00] * mu[m00] * inv_tau[m00]
+        tl[m01] = lam[m01] * rho * inv_tau[m01]
+        tr[m01] = lam[m01] * inv_tau[m01]
+        tm[m10] = mu[m10] * rho * inv_tau[m10]
+        tr[m10] = mu[m10] * inv_tau[m10]
+        tr[m11] = -inv_tau[m11]
         gl, gm = w * (x - lam + tl), w * (y - mu + tm)
         g_att = -(np.bincount(hi, gl, n) + np.bincount(ai, gm, n)) + 2 * reg * att
         g_dfn = (np.bincount(ai, gl, n) + np.bincount(hi, gm, n)) + 2 * reg * dfn
         g_att -= g_att.mean()
         g_dfn -= g_dfn.mean()
-        grad = np.concatenate([g_att, g_dfn, [-gl.sum(), -(w * tr).sum(), -(gl.sum() + gm.sum())]])
+        grad = np.concatenate([g_att, g_dfn, [-(gl * localia).sum(), -(w * tr).sum(), -(gl.sum() + gm.sum())]])
         return val, grad
 
     p0 = np.zeros(2 * n + 3)
     p0[2 * n] = 0.2
     p0[2 * n + 2] = math.log(max(0.3, float(np.average((x + y) / 2, weights=w))))
     bounds = [(None, None)] * (2 * n + 1) + [(-0.3, 0.3), (None, None)]
+    if not np.any(localia):
+        p0[2 * n] = 0.0
+        bounds[2 * n] = (0.0, 0.0)
     return fun, p0, bounds, equipos
 
 
@@ -106,7 +115,13 @@ def ajustar_dc(df, fecha_ref, half_life, reg=0.5, p0_prev=None):
         p0[2 * n] = float(p0_prev.get("ha", p0[2 * n]))
         p0[2 * n + 1] = float(np.clip(p0_prev.get("rho", 0.0), -0.29, 0.29))
         p0[2 * n + 2] = float(p0_prev.get("c", p0[2 * n + 2]))
-    p = minimize(fun, p0, jac=True, method="L-BFGS-B", bounds=bounds, options={"maxiter": 400}).x
+    resultado = minimize(fun, p0, jac=True, method="L-BFGS-B", bounds=bounds, options={"maxiter": 400})
+    if not resultado.success:
+        resultado = minimize(fun, p0, jac=True, method="L-BFGS-B", bounds=bounds,
+                             options={"maxiter": 1000, "maxls": 40})
+    if not resultado.success or not np.isfinite(resultado.fun) or not np.isfinite(resultado.x).all():
+        raise RuntimeError("Dixon-Coles no convergió. Revisa los datos y el ajuste.")
+    p = resultado.x
     att, dfn = p[:n] - p[:n].mean(), p[n:2 * n] - p[n:2 * n].mean()
     return {"att": dict(zip(equipos, att)), "dfn": dict(zip(equipos, dfn)),
             "ha": float(p[2 * n]), "rho": float(p[2 * n + 1]), "c": float(p[2 * n + 2])}
@@ -224,63 +239,42 @@ def ajuste_contexto_seleccion(h, a, torneo_nombre=None, fase="Grupos", neutral=F
     }
 
 
-def probabilidad_clasificacion_matamata(p_fin, h, a):
-    """Calcula la probabilidad de clasificar a la siguiente ronda en un partido Mata-Mata (90' + Tiempo Extra + Penales)."""
-    ph, pd_90, pa = float(p_fin[0]), float(p_fin[1]), float(p_fin[2])
-    pts_h = float(RANKING_FIFA_PUNTOS.get(h, 1400))
-    pts_a = float(RANKING_FIFA_PUNTOS.get(a, 1400))
-    # En Tiempo Extra (30') pesa 60% la fuerza del partido y 40% la jerarquía; en Penales es casi 52/48 hacia el de mayor jerarquía
-    fuerza_90 = ph / max(ph + pa, 1e-6)
-    jerarquia = 1.0 / (1.0 + math.exp(-(pts_h - pts_a) / 280.0))
-    # 38% de los empates en 90' se resuelven en prórroga; 62% van a penales
-    p_et_h = pd_90 * 0.38 * (0.65 * fuerza_90 + 0.35 * jerarquia)
-    p_et_a = pd_90 * 0.38 * (1.0 - (0.65 * fuerza_90 + 0.35 * jerarquia))
-    p_pen_h = pd_90 * 0.62 * (0.50 + 0.12 * (jerarquia - 0.5))
-    p_pen_a = pd_90 * 0.62 * (1.0 - (0.50 + 0.12 * (jerarquia - 0.5)))
-    clas_h = float(np.clip(ph + p_et_h + p_pen_h, 0.01, 0.99))
-    clas_a = float(np.clip(1.0 - clas_h, 0.01, 0.99))
+def probabilidad_clasificacion_matamata(p_fin, h, a, lam, mu):
+    """Escenario de partido unico con prorroga y penales 50/50."""
+    ph, pd_90, pa = map(float, p_fin)
+    # Prorroga de 30 minutos con tasas proporcionales, supuesto sin validar.
+    goles = np.arange(10)
+    extra = np.outer(poisson.pmf(goles, lam / 3), poisson.pmf(goles, mu / 3))
+    extra /= extra.sum()
+    eh, ed, ea = probs_1x2(extra)
+    p_et_h, p_et_a = pd_90 * eh, pd_90 * ea
+    p_pen_h = p_pen_a = pd_90 * ed * 0.5
+    clas_h = ph + p_et_h + p_pen_h
+    clas_a = pa + p_et_a + p_pen_a
     return {
-        "clasifica_h": clas_h,
-        "clasifica_a": clas_a,
-        "cuota_justa_clas_h": round(1.0 / max(clas_h, 1e-6), 2),
-        "cuota_justa_clas_a": round(1.0 / max(clas_a, 1e-6), 2),
-        "gana_90_h": ph,
-        "gana_90_a": pa,
-        "gana_et_h": p_et_h,
-        "gana_et_a": p_et_a,
-        "gana_pen_h": p_pen_h,
-        "gana_pen_a": p_pen_a,
+        "clasifica_h": clas_h, "clasifica_a": clas_a,
+        "cuota_justa_clas_h": round(1 / max(clas_h, 1e-9), 2),
+        "cuota_justa_clas_a": round(1 / max(clas_a, 1e-9), 2),
+        "gana_90_h": ph, "gana_90_a": pa,
+        "gana_et_h": p_et_h, "gana_et_a": p_et_a,
+        "gana_pen_h": p_pen_h, "gana_pen_a": p_pen_a,
     }
 
 
 def beneficio_pago_anticipado_2g(M, p_fin):
-    """Calcula la probabilidad efectiva de cobrar en Betano / Betsafe con la regla de 'Pago Anticipado (+2 goles de ventaja)':
-    suma los escenarios donde el equipo toma ventaja de 2 goles (ej. 2-0 o 3-1) pero termina empatando (2-2, 3-3) o perdiendo (2-3)."""
-    p = np.asarray(p_fin, dtype=float)
-    bono_h = float(0.18 * M[2, 2] + 0.26 * M[3, 3] + 0.10 * M[2, 3] + 0.14 * M[3, 4])
-    bono_a = float(0.18 * M[2, 2] + 0.26 * M[3, 3] + 0.10 * M[3, 2] + 0.14 * M[4, 3])
-    ph_pa = min(0.985, float(p[0]) + bono_h)
-    pa_pa = min(0.985, float(p[2]) + bono_a)
-    return {
-        "prob_h_pa": ph_pa,
-        "bono_h_pp": round((ph_pa - float(p[0])) * 100.0, 2),
-        "cuota_justa_h_pa": round(1.0 / max(ph_pa, 1e-6), 2),
-        "prob_a_pa": pa_pa,
-        "bono_a_pp": round((pa_pa - float(p[2])) * 100.0, 2),
-        "cuota_justa_a_pa": round(1.0 / max(pa_pa, 1e-6), 2),
-    }
+    raise NotImplementedError("Se requieren secuencias de goles y reglas verificadas de la casa.")
 
 
-def tasas_dc(m, h, a, neutral=False, torneo_fifa=None, fase_fifa="Grupos"):
+def tasas_dc(m, h, a, neutral=False, torneo_fifa=None, fase_fifa="Grupos", aplicar_altura=False):
     """Equipos sin historial usan 0 = media de la liga. En cancha neutral no hay ventaja de local."""
     ha = 0.0 if neutral else m["ha"]
     lam = math.exp(m["c"] + ha + m["att"].get(h, 0.0) - m["dfn"].get(a, 0.0))
     mu = math.exp(m["c"] + m["att"].get(a, 0.0) - m["dfn"].get(h, 0.0))
-    if not neutral and (h in ALTITUD_PERU or a in ALTITUD_PERU):
+    if aplicar_altura and not neutral and (h in ALTITUD_PERU or a in ALTITUD_PERU):
         aj = ajuste_altura_peru(h, a)
         lam *= aj["mult_h"]
         mu *= aj["mult_a"]
-    elif h in RANKING_FIFA_PUNTOS or a in RANKING_FIFA_PUNTOS or torneo_fifa:
+    elif torneo_fifa:
         aj_f = ajuste_contexto_seleccion(h, a, torneo_nombre=torneo_fifa, fase=fase_fifa, neutral=neutral)
         if aj_f["activo"]:
             lam *= aj_f["mult_h"]
@@ -300,6 +294,11 @@ def tasas_cruzadas(m_h, m_a, h, a, delta_h, delta_a, neutral=False):
 
 
 def matriz(lam, mu, rho, k=MAX_GOLES):
+    if not (np.isfinite(lam) and np.isfinite(mu) and lam > 0 and mu > 0 and np.isfinite(rho)):
+        raise ValueError("Las tasas deben ser positivas y finitas")
+    # Mantener positivas las cuatro correcciones para este encuentro.
+    rho = float(np.clip(rho, max(-1 / lam, -1 / mu) + 1e-8,
+                        min(1.0, 1 / (lam * mu)) - 1e-8))
     g = np.arange(k + 1)
     M = np.outer(poisson.pmf(g, lam), poisson.pmf(g, mu))
     M[0, 0] *= max(1e-6, 1.0 - lam * mu * rho)
@@ -312,6 +311,21 @@ def matriz(lam, mu, rho, k=MAX_GOLES):
 
 def probs_1x2(M):
     return np.array([np.tril(M, -1).sum(), np.trace(M), np.triu(M, 1).sum()])
+
+
+def reconciliar_matriz(M, p_1x2):
+    """Redistribuye masa por resultado para compartir una matriz entre mercados."""
+    p = np.asarray(p_1x2, dtype=float)
+    if p.shape != (3,) or not np.isfinite(p).all() or np.any(p < 0) or p.sum() <= 0:
+        raise ValueError("Probabilidades 1X2 inválidas")
+    p = p / p.sum()
+    base = probs_1x2(M)
+    if np.any((base <= 0) & (p > 0)):
+        raise ValueError("La matriz no tiene soporte para el resultado solicitado")
+    i, j = np.indices(M.shape)
+    region = np.where(i > j, 0, np.where(i == j, 1, 2))
+    factores = np.divide(p, base, out=np.zeros(3), where=base > 0)
+    return M * factores[region]
 
 
 def mercados_goles(M):
@@ -430,39 +444,50 @@ def _resolver_linea_asiatica(M, diff_mat, linea):
     return gana, nula, pierde, exito_ef, no_pierde, cuota
 
 
+def detalle_liquidacion_asiatica(M, diff_mat, linea):
+    """Probabilidades de liquidación completa y parcial para una línea asiática."""
+    if int(round(linea * 4)) % 2:
+        resultado = (np.sign(diff_mat + linea - 0.25) + np.sign(diff_mat + linea + 0.25)) / 2
+    else:
+        resultado = np.sign(diff_mat + linea)
+    masas = [float(M[resultado == x].sum()) for x in (1, 0.5, 0, -0.5, -1)]
+    gc, mg, nula, mp, pc = masas
+    gana = gc + 0.5 * mg
+    pierde = pc + 0.5 * mp
+    return {
+        "Ganancia completa %": 100 * gc, "Media ganancia %": 100 * mg,
+        "Nula %": 100 * nula, "Media pérdida %": 100 * mp, "Pérdida completa %": 100 * pc,
+        "Cuota justa": round(1 + pierde / gana, 2) if gana > 0 else np.inf,
+    }
+
+
 def mercados_asiaticos(M, p_fin=None, home="Local", away="Visita"):
     """Calcula Draw No Bet (Empate No Acción), Hándicaps Asiáticos de resultado y Líneas de Goles Asiáticas."""
     p = probs_1x2(M) if p_fin is None else np.asarray(p_fin, dtype=float)
+    if p_fin is not None:
+        M = reconciliar_matriz(M, p)
     idx = np.arange(M.shape[0])
     D = np.subtract.outer(idx, idx)  # goles_local - goles_visita
     G = np.add.outer(idx, idx)       # goles totales
 
     filas_ah = []
     # DNB (AH 0.0) usando probabilidades finales del ensemble
-    for eq, p_g, p_p in ((f"{home} DNB (AH 0.0)", p[0], p[2]), (f"{away} DNB (AH 0.0)", p[2], p[0])):
+    for eq, p_g, p_p, diff in ((f"{home} DNB (AH 0.0)", p[0], p[2], D), (f"{away} DNB (AH 0.0)", p[2], p[0], -D)):
         exito = float(p_g / max(p_g + p_p, 1e-6))
         filas_ah.append({
             "Mercado": eq,
-            "Gana %": float(p_g) * 100,
-            "Reembolso %": float(p[1]) * 100,
-            "No pierde %": float(p_g + p[1]) * 100,
+            **detalle_liquidacion_asiatica(M, diff, 0),
             "Éxito sin empate %": exito * 100,
-            "Cuota justa": round(1.0 / max(exito, 1e-6), 2),
         })
 
     # Hándicaps asiáticos de resultado desde la matriz M
     for eq, mat_d, lns in ((home, D, [-1.0, -0.75, -0.5, -0.25, 0.25, 0.5]),
                            (away, -D, [-0.5, -0.25, 0.25, 0.5, 0.75, 1.0])):
         for h in lns:
-            gana, nula, _, exito_ef, no_pierde, cuota = _resolver_linea_asiatica(M, mat_d, h)
             signo = f"+{h:g}" if h > 0 else f"{h:g}"
             filas_ah.append({
                 "Mercado": f"{eq} AH {signo}",
-                "Gana %": gana * 100,
-                "Reembolso %": nula * 100,
-                "No pierde %": no_pierde * 100,
-                "Éxito sin empate %": exito_ef * 100,
-                "Cuota justa": round(min(cuota, 99.0), 2),
+                **detalle_liquidacion_asiatica(M, mat_d, h),
             })
 
     filas_goles = []
@@ -470,14 +495,9 @@ def mercados_asiaticos(M, p_fin=None, home="Local", away="Visita"):
                              ("Under", -G, [2.0, 2.25, 2.75, 3.0, 3.25])):
         for l in lns:
             linea_eval = -l if tipo == "Over" else l
-            gana, nula, _, exito_ef, no_pierde, cuota = _resolver_linea_asiatica(M, mat_g, linea_eval)
             filas_goles.append({
                 "Mercado": f"{tipo} {l:g} goles (asiático)",
-                "Gana %": gana * 100,
-                "Reembolso %": nula * 100,
-                "No pierde %": no_pierde * 100,
-                "Éxito efectivo %": exito_ef * 100,
-                "Cuota justa": round(min(cuota, 99.0), 2),
+                **detalle_liquidacion_asiatica(M, mat_g, linea_eval),
             })
 
     return {"handicap": pd.DataFrame(filas_ah).set_index("Mercado"),
@@ -555,7 +575,7 @@ def diagnosticar_consenso(p_dc, p_elo, p_lr, n_h, n_a):
         if pocos_datos:
             motivo.append(f"muestra corta ({min(n_h, n_a)} PJ)")
         return {
-            "estado": "🔴 Alerta: Partido Trampa / Alta Discrepancia",
+            "estado": "🔴 Alta discrepancia o muestra corta",
             "spread_pp": round(spread_pp, 1),
             "es_trampa": True,
             "mensaje": "⚠️ Precaución (No-Bet o reducir stake): " + ", ".join(motivo) + ".",
@@ -579,27 +599,15 @@ def diagnosticar_consenso(p_dc, p_elo, p_lr, n_h, n_a):
 
 
 def selecciones_bajo_riesgo(home, away, p_fin, s_1x2, mk, s_mk, secundarios=None, basico=False, max_picks=3, penalizacion_consenso=0.0):
-    """Selecciona entre 2 y 3 mercados independientes con alta probabilidad y bajo riesgo (alto piso P10 en Monte Carlo).
-    Descarta cuotas triviales (>90%) salvo que no exista alternativa en esa familia, y diversifica por categoría."""
+    """Ordena estimaciones por categoría y sensibilidad. No certifica riesgo ni independencia."""
     candidatos = []
 
     def agregar(familia, nombre, prob, muestras, penalizacion=0.0):
         prob = float(prob)
         p10, p90 = float(np.percentile(muestras, 10)), float(np.percentile(muestras, 90))
-        # Penaliza opciones fuera del rango ideal [65%, 89%] para evitar mercados triviales (>90%) o muy riesgosos (<65%)
-        pen_rango = 0.0
-        if prob > 0.89:
-            pen_rango = (prob - 0.89) * 1.8
-        elif prob < 0.65:
-            pen_rango = (0.65 - prob) * 1.5
-        score = p10 - 0.25 * (p90 - p10) - penalizacion - penalizacion_consenso - pen_rango
-        if 0.58 <= prob <= 0.94:
-            if prob >= 0.76 and p10 >= 0.68 and penalizacion_consenso < 0.03:
-                riesgo = "🟢 Muy bajo"
-            elif prob >= 0.68 and p10 >= 0.60:
-                riesgo = "🟢 Bajo"
-            else:
-                riesgo = "🟡 Moderado-bajo"
+        score = p10 - 0.25 * (p90 - p10) - penalizacion - penalizacion_consenso
+        if 0.58 <= prob <= 1:
+            riesgo = "Sin validar"
             candidatos.append({
                 "Selección": nombre,
                 "Categoría": familia,
@@ -626,15 +634,6 @@ def selecciones_bajo_riesgo(home, away, p_fin, s_1x2, mk, s_mk, secundarios=None
     # 12 (Local o Visita) solo tiene sentido táctico en duelos abiertos y parejos donde el empate es el menos probable
     if min(p_h, p_a) >= 0.24 and max(p_h, p_a) <= 0.55 and p_d < min(p_h, p_a):
         agregar("Resultado", etq_12, p_h + p_a, s_1x2[:, 0] + s_1x2[:, 2], 0.025)
-    # Draw No Bet (solo útil para favoritos moderados <70% donde cubrir el empate aporta valor real)
-    denom_dnb = np.maximum(s_1x2[:, 0] + s_1x2[:, 2], 1e-6)
-    if 0.45 <= p_h < 0.70:
-        p_dnb_h = float(p_h / max(p_h + p_a, 1e-6))
-        agregar("Resultado", f"{home} DNB (Empate No Acción)", p_dnb_h, s_1x2[:, 0] / denom_dnb, 0.015)
-    if 0.45 <= p_a < 0.70:
-        p_dnb_a = float(p_a / max(p_h + p_a, 1e-6))
-        agregar("Resultado", f"{away} DNB (Empate No Acción)", p_dnb_a, s_1x2[:, 2] / denom_dnb, 0.015)
-
     # 2. Familia Goles (Over / Under)
     for k, etq in (("Over 1.5", "Over 1.5 goles"), ("Over 2.5", "Over 2.5 goles"),
                    ("Under 2.5", "Under 2.5 goles"), ("Under 3.5", "Under 3.5 goles")):
@@ -699,12 +698,14 @@ def escanear_jornada(partidos, P_liga, fecha, w_dc=0.6, sigma=0.12, basico=False
             elo_ext_h = item.get("elo_ext_h")
             elo_ext_a = item.get("elo_ext_a")
             f_partido = pd.Timestamp(item.get("fecha", fecha))
+            neutral_partido = bool(item.get("neutral", cod_h == "FIFA"))
         else:
             h, a = item
             cod_h = cod_a = None
             nom_liga = ""
             elo_ext_h = elo_ext_a = None
             f_partido = pd.Timestamp(fecha)
+            neutral_partido = False
 
         if h == a:
             continue
@@ -717,14 +718,14 @@ def escanear_jornada(partidos, P_liga, fecha, w_dc=0.6, sigma=0.12, basico=False
                 continue
             est, dc, lr, df = P_actual["estado"], P_actual["dc"], P_actual["lr"], P_actual["df"]
             tasa_emp = float((df["FTR"] == "D").mean())
-            lam, mu = tasas_dc(dc, h, a, False)
+            lam, mu = tasas_dc(dc, h, a, neutral_partido)
             rho = dc["rho"]
             M = matriz(lam, mu, rho)
             p_dc = probs_1x2(M)
-            p_elo = est.elo.prob_1x2(h, a, False, tasa_empate=tasa_emp)
+            p_elo = est.elo.prob_1x2(h, a, neutral_partido, tasa_empate=tasa_emp)
             f = est.features(h, a, f_partido)
             p_lr = predecir_lr(lr, pd.DataFrame([f])[FEATS])[0]
-            p_sec = p_lr
+            p_sec = p_elo if neutral_partido else p_lr
             p_fin = w_dc * p_dc + (1.0 - w_dc) * p_sec
             n_h, n_a = est.n.get(h, 0), est.n.get(a, 0)
             cons = diagnosticar_consenso(p_dc, p_elo, p_lr, n_h, n_a)
@@ -735,7 +736,7 @@ def escanear_jornada(partidos, P_liga, fecha, w_dc=0.6, sigma=0.12, basico=False
             lam, mu, rho = tasas_cruzadas(dc_h, dc_a, h, a, fz_h * ELO_A_LOG, fz_a * ELO_A_LOG, False)
             M = matriz(lam, mu, rho)
             p_dc = probs_1x2(M)
-            p_elo = prob_cruzada(elo_h, elo_a, fz_h, fz_a, False)
+            p_elo = prob_cruzada(elo_h + fz_h, elo_a + fz_a, neutral=False)
             p_sec = p_elo
             p_fin = w_dc * p_dc + (1.0 - w_dc) * p_sec
             cons = diagnosticar_consenso(p_dc, p_elo, None, max(n_h, 12), max(n_a, 12))
@@ -752,49 +753,14 @@ def escanear_jornada(partidos, P_liga, fecha, w_dc=0.6, sigma=0.12, basico=False
             pm = mu * math.exp(rng.normal(-0.5 * s_mu**2, s_mu))
             Ms = matriz(pl, pm, rho)
             s_1x2.append(w_dc * probs_1x2(Ms) + (1.0 - w_dc) * p_sec)
-            s_mk.append(mercados_goles(Ms))
+            s_mk.append(mercados_goles(reconciliar_matriz(Ms, s_1x2[-1])))
         s_1x2 = np.array(s_1x2)
-        mk = mercados_goles(M)
+        mk = mercados_goles(reconciliar_matriz(M, p_fin))
         picks = selecciones_bajo_riesgo(h, a, p_fin, s_1x2, mk, s_mk, basico=basico,
                                         max_picks=2, penalizacion_consenso=cons["penalizacion"])
         if not picks:
             continue
         mejor = picks[0]
-
-        # Candidatos para el armador "Picante (Cuota >= 5.0)" de este partido
-        cands_pic = [
-            {"sel": p["Selección"], "p": float(p["Probabilidad"]), "p10": float(p["P10"])}
-            for p in picks
-        ]
-        cands_pic.extend([
-            {"sel": f"Gana {h}", "p": float(p_fin[0]), "p10": float(np.percentile(s_1x2[:, 0], 10))},
-            {"sel": f"Gana {a}", "p": float(p_fin[2]), "p10": float(np.percentile(s_1x2[:, 2], 10))},
-            {"sel": "Over 2.5 goles", "p": float(mk["Over 2.5"]), "p10": float(np.percentile([m["Over 2.5"] for m in s_mk], 10))},
-            {"sel": "Over 3.5 goles", "p": float(mk["Over 3.5"]), "p10": float(np.percentile([m["Over 3.5"] for m in s_mk], 10))},
-            {"sel": "Under 2.5 goles", "p": float(mk["Under 2.5"]), "p10": float(np.percentile([m["Under 2.5"] for m in s_mk], 10))},
-        ])
-        if float(p_fin[1]) >= 0.26:
-            cands_pic.append({"sel": "Empate (X)", "p": float(p_fin[1]), "p10": float(np.percentile(s_1x2[:, 1], 10))})
-        if not basico:
-            ratio_h = float(p_fin[0]) / max(float(p_dc[0]), 1e-6)
-            ratio_a = float(p_fin[2]) / max(float(p_dc[2]), 1e-6)
-            p_ho15 = float(np.clip((np.tril(M, -1).sum() - M[1, 0]) * ratio_h, 0.01, 0.92))
-            p_ho25 = float(np.clip((np.tril(M, -1).sum() - M[1, 0] - M[2, 0]) * ratio_h, 0.01, 0.90))
-            p_ao15 = float(np.clip((np.triu(M, 1).sum() - M[0, 1]) * ratio_a, 0.01, 0.92))
-            p_ao25 = float(np.clip((np.triu(M, 1).sum() - M[0, 1] - M[0, 2]) * ratio_a, 0.01, 0.90))
-            cands_pic.extend([
-                {"sel": "Ambos marcan (Sí)", "p": float(mk["Ambos marcan (BTTS)"]),
-                 "p10": float(np.percentile([m["Ambos marcan (BTTS)"] for m in s_mk], 10))},
-                {"sel": f"Gana {h} + Over 1.5 goles", "p": p_ho15, "p10": p_ho15 * 0.88},
-                {"sel": f"Gana {h} + Over 2.5 goles", "p": p_ho25, "p10": p_ho25 * 0.86},
-                {"sel": f"Gana {a} + Over 1.5 goles", "p": p_ao15, "p10": p_ao15 * 0.88},
-                {"sel": f"Gana {a} + Over 2.5 goles", "p": p_ao25, "p10": p_ao25 * 0.86},
-            ])
-        vistos_pic = {}
-        for cp in cands_pic:
-            if 0.18 <= cp["p"] <= 0.88 and cp["sel"] not in vistos_pic:
-                vistos_pic[cp["sel"]] = cp
-        opciones_pic = sorted(vistos_pic.values(), key=lambda x: x["p"], reverse=True)
 
         fila = {}
         if nom_liga:
@@ -804,7 +770,7 @@ def escanear_jornada(partidos, P_liga, fecha, w_dc=0.6, sigma=0.12, basico=False
             "Mejor selección": mejor["Selección"],
             "Categoría": mejor["Categoría"],
             "Probabilidad %": round(mejor["Probabilidad"] * 100, 1),
-            "Piso MC (P10) %": round(mejor["P10"] * 100, 1),
+            "Sensibilidad P10 % ": round(mejor["P10"] * 100, 1),
             "Cuota justa": mejor["Cuota justa"],
             "Cuota valor (EV≥2%)": round(1.02 / max(mejor["Probabilidad"], 1e-6), 2),
             "Riesgo": mejor["Riesgo"],
@@ -812,7 +778,6 @@ def escanear_jornada(partidos, P_liga, fecha, w_dc=0.6, sigma=0.12, basico=False
             "_p": mejor["Probabilidad"],
             "_p10": mejor["P10"],
             "_trampa": cons["es_trampa"],
-            "_pic": opciones_pic,
         })
         filas.append(fila)
 
@@ -820,7 +785,7 @@ def escanear_jornada(partidos, P_liga, fecha, w_dc=0.6, sigma=0.12, basico=False
     combinada, triple, picante = None, None, None
     picantes = []
     no_trampa = [x for x in filas if not x["_trampa"]]
-    aptos_doble = no_trampa if len(no_trampa) >= 2 else filas
+    aptos_doble = no_trampa
     if len(aptos_doble) >= 2:
         a1, a2 = aptos_doble[0], aptos_doble[1]
         p_comb = a1["_p"] * a2["_p"]
@@ -829,11 +794,11 @@ def escanear_jornada(partidos, P_liga, fecha, w_dc=0.6, sigma=0.12, basico=False
             "Selección 1": f"{a1['Partido']}: {a1['Mejor selección']} ({a1['Probabilidad %']:.1f}%)",
             "Selección 2": f"{a2['Partido']}: {a2['Mejor selección']} ({a2['Probabilidad %']:.1f}%)",
             "Probabilidad conjunta %": round(p_comb * 100.0, 1),
-            "Piso conjunto (P10) %": round(p10_comb * 100.0, 1),
+            "Producto sensibilidad P10 %": round(p10_comb * 100.0, 1),
             "Cuota justa combinada": round(1.0 / max(p_comb, 1e-6), 2),
             "Cuota con valor (EV≥2%)": round(1.02 / max(p_comb, 1e-6), 2),
         }
-    aptos_triple = no_trampa if len(no_trampa) >= 3 else filas
+    aptos_triple = no_trampa
     if len(aptos_triple) >= 3:
         a1, a2, a3 = aptos_triple[0], aptos_triple[1], aptos_triple[2]
         p_tri = a1["_p"] * a2["_p"] * a3["_p"]
@@ -843,93 +808,13 @@ def escanear_jornada(partidos, P_liga, fecha, w_dc=0.6, sigma=0.12, basico=False
             "Selección 2": f"{a2['Partido']}: {a2['Mejor selección']} ({a2['Probabilidad %']:.1f}%)",
             "Selección 3": f"{a3['Partido']}: {a3['Mejor selección']} ({a3['Probabilidad %']:.1f}%)",
             "Probabilidad conjunta %": round(p_tri * 100.0, 1),
-            "Piso conjunto (P10) %": round(p10_tri * 100.0, 1),
+            "Producto sensibilidad P10 %": round(p10_tri * 100.0, 1),
             "Cuota justa combinada": round(1.0 / max(p_tri, 1e-6), 2),
             "Cuota con valor (EV≥2%)": round(1.02 / max(p_tri, 1e-6), 2),
         }
 
-    # --- Armador "El Picante del Día" (Cuota objetivo >= 5.00 para probar suerte) ---
-    base_pic = no_trampa if len(no_trampa) >= 2 else filas
-    if len(base_pic) >= 2:
-        def _formatear_picante(titulo, elegidos):
-            p_tot = float(np.prod([e["p"] for e in elegidos]))
-            p10_tot = float(np.prod([e["p10"] for e in elegidos]))
-            cuota_tot = round(1.0 / max(p_tot, 1e-6), 2)
-            return {
-                "Título": titulo,
-                "Cantidad de partidos": len(elegidos),
-                "Selecciones": [
-                    f"{e['partido']}: {e['sel']} ({e['p'] * 100:.1f}% · cuota ~{1.0 / max(e['p'], 1e-6):.2f})"
-                    for e in elegidos
-                ],
-                "Probabilidad conjunta %": round(p_tot * 100.0, 1),
-                "Piso conjunto (P10) %": round(p10_tot * 100.0, 1),
-                "Cuota justa combinada": cuota_tot,
-                "Multiplicador x10": round(cuota_tot * 10.0, 1),
-            }
-
-        # Estrategia A: Escalera acumulativa (empieza con las más seguras y sube cuota si faltan partidos para llegar a 5.0+)
-        esc = [{"partido": f["Partido"], "sel": f["Mejor selección"], "p": f["_p"], "p10": f["_p10"], "opts": f["_pic"]}
-               for f in base_pic]
-        acum = []
-        p_acum = 1.0
-        for item in esc:
-            acum.append({"partido": item["partido"], "sel": item["sel"], "p": item["p"], "p10": item["p10"], "opts": item["opts"]})
-            p_acum *= item["p"]
-            if 1.0 / max(p_acum, 1e-6) >= 5.0:
-                break
-        # Si aún no llega a cuota 5.0 (porque hay pocos partidos), subir escalonadamente a mercados más picantes en esos partidos
-        for _ in range(30):
-            if 1.0 / max(float(np.prod([x["p"] for x in acum])), 1e-6) >= 5.0:
-                break
-            mejor_salto = None
-            for idx, item in enumerate(acum):
-                for op in item["opts"]:
-                    if op["p"] < item["p"] - 0.01:
-                        nuevo_p = float(np.prod([x["p"] for j, x in enumerate(acum) if j != idx])) * op["p"]
-                        # Preferir el cambio más suave que acerque o supere cuota 5.0 con el mayor producto de probabilidad
-                        if mejor_salto is None or op["p"] / item["p"] > mejor_salto[2]:
-                            mejor_salto = (idx, op, op["p"] / item["p"], nuevo_p)
-                        break
-            if mejor_salto is None:
-                break
-            idx_s, op_s, _, _ = mejor_salto
-            acum[idx_s]["sel"] = op_s["sel"]
-            acum[idx_s]["p"] = op_s["p"]
-            acum[idx_s]["p10"] = op_s["p10"]
-
-        if 1.0 / max(float(np.prod([x["p"] for x in acum])), 1e-6) >= 5.0:
-            picantes.append(_formatear_picante("🌶️ Escalera Picante (Máxima probabilidad para Cuota 5.0+)", acum))
-
-        # Estrategia B: Bomba Express de 2 o 3 partidos (cuotas medias-altas combinadas >= 5.0)
-        top_m = base_pic[:min(len(base_pic), 6)]
-        mejor_bomba = None
-        for n_legs in (2, 3):
-            if len(top_m) < n_legs:
-                continue
-            from itertools import combinations, product
-            for idxs in combinations(range(len(top_m)), n_legs):
-                listas_ops = [
-                    [{"partido": top_m[i]["Partido"], "sel": op["sel"], "p": op["p"], "p10": op["p10"]}
-                     for op in top_m[i]["_pic"][:6]]
-                    for i in idxs
-                ]
-                for combo in product(*listas_ops):
-                    p_c = float(np.prod([c["p"] for c in combo]))
-                    cuota_c = 1.0 / max(p_c, 1e-6)
-                    if 5.0 <= cuota_c <= 14.0:
-                        if mejor_bomba is None or p_c > mejor_bomba[0]:
-                            mejor_bomba = (p_c, list(combo))
-        if mejor_bomba is not None:
-            cand_b = _formatear_picante("💣 Bomba Express (Pocos partidos · Cuota 5.0+)", mejor_bomba[1])
-            if not picantes or cand_b["Selecciones"] != picantes[0]["Selecciones"]:
-                picantes.append(cand_b)
-
-        if picantes:
-            picante = picantes[0]
-
     for x in filas:
-        for k in ("_p", "_p10", "_trampa", "_pic"):
+        for k in ("_p", "_p10", "_trampa"):
             x.pop(k, None)
     return {"ranking": pd.DataFrame(filas), "combinada": combinada, "triple": triple,
             "picante": picante, "picantes": picantes}

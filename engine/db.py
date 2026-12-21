@@ -16,7 +16,7 @@ CREATE TABLE IF NOT EXISTS partidos (
     tiros_l REAL, tiros_v REAL, tiros_p_l REAL, tiros_p_v REAL, corners_l REAL, corners_v REAL,
     cuota_l REAL, cuota_e REAL, cuota_v REAL,
     faltas_l REAL, faltas_v REAL, amarillas_l REAL, amarillas_v REAL, rojas_l REAL, rojas_v REAL,
-    arbitro TEXT, xg_l REAL, xg_v REAL
+    arbitro TEXT, xg_l REAL, xg_v REAL, fuente_xg TEXT, neutral INTEGER, torneo TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_partidos_comp_fecha ON partidos(competicion, fecha);
 CREATE TABLE IF NOT EXISTS elo_actual (
@@ -44,7 +44,7 @@ CREATE TABLE IF NOT EXISTS bitacora_apuestas (
 COLS = ["id", "tipo", "competicion", "temporada", "fecha", "local", "visita", "goles_l", "goles_v",
         "resultado", "tiros_l", "tiros_v", "tiros_p_l", "tiros_p_v", "corners_l", "corners_v",
         "cuota_l", "cuota_e", "cuota_v", "faltas_l", "faltas_v", "amarillas_l", "amarillas_v",
-        "rojas_l", "rojas_v", "arbitro", "xg_l", "xg_v"]
+        "rojas_l", "rojas_v", "arbitro", "xg_l", "xg_v", "fuente_xg", "neutral", "torneo"]
 
 MAPA = {"fecha": "Date", "local": "HomeTeam", "visita": "AwayTeam", "goles_l": "FTHG", "goles_v": "FTAG",
         "resultado": "FTR", "tiros_l": "HS", "tiros_v": "AS", "tiros_p_l": "HST", "tiros_p_v": "AST",
@@ -67,7 +67,7 @@ def _migrar(con):
     existentes = {r[1] for r in con.execute("PRAGMA table_info(partidos)")}
     for c in COLS:
         if c not in existentes:
-            tipo_col = "TEXT" if c == "arbitro" else "REAL"
+            tipo_col = "TEXT" if c in ("arbitro", "fuente_xg", "torneo") else "REAL"
             con.execute(f"ALTER TABLE partidos ADD COLUMN {c} {tipo_col}")
     con.commit()
 
@@ -97,6 +97,8 @@ def guardar_partidos(con, filas):
     registros = []
     for f in filas:
         f = dict(f)
+        if f.get("fuente_xg") not in ("proveedor", "understat", "usuario_observado"):
+            f["xg_l"] = f["xg_v"] = None
         gl, gv = f.get("goles_l"), f.get("goles_v")
         if f.get("resultado") is None and gl is not None and gv is not None:
             f["resultado"] = "H" if gl > gv else ("D" if gl == gv else "A")
@@ -161,20 +163,17 @@ def cargar_partidos(competicion, con=None):
         else:
             df[c] = np.nan
 
-    # Si faltan xGH/xGA pero hay tiros a puerta (HST/AST), calcula xG empírico por calidad de volumen ofensivo
-    # calibrado a la media de goles de la liga para no sesgar el intercepto de Dixon-Coles
-    falta_xg = df["xGH"].isna() & df["HST"].notna() & df["AST"].notna()
-    if falta_xg.any():
-        hs_resto = np.maximum(df["HS"].fillna(df["HST"] * 2.6) - df["HST"], 0.0)
-        as_resto = np.maximum(df["AS"].fillna(df["AST"] * 2.6) - df["AST"], 0.0)
-        hc_val = df["HC"].fillna(5.0)
-        ac_val = df["AC"].fillna(4.5)
-        raw_h = 0.28 * df["HST"] + 0.04 * hs_resto + 0.015 * hc_val
-        raw_a = 0.28 * df["AST"] + 0.04 * as_resto + 0.015 * ac_val
-        escala_h = float(df["FTHG"].mean() / max(raw_h.mean(), 1e-6))
-        escala_a = float(df["FTAG"].mean() / max(raw_a.mean(), 1e-6))
-        df.loc[falta_xg, "xGH"] = (raw_h[falta_xg] * escala_h).round(3)
-        df.loc[falta_xg, "xGA"] = (raw_a[falta_xg] * escala_a).round(3)
+    # Las bases antiguas mezclan xG de proveedor y estimaciones sin procedencia.
+    # Se conservan en SQLite, pero solo se usan los xG identificados como observados.
+    observado = df["fuente_xg"].isin(["proveedor", "understat", "usuario_observado"])
+    df.loc[~observado, ["xGH", "xGA"]] = np.nan
+    # V14 generaba estas estadísticas para selecciones a partir del marcador.
+    # No se consideran observaciones en V15, incluso en bases ya existentes.
+    seleccion = df["tipo"].eq("seleccion")
+    df.loc[seleccion, ["HS", "AS", "HST", "AST", "HC", "AC", "HF", "AF", "HY", "AY", "HR", "AR", "xGH", "xGA"]] = np.nan
+    # En registros internacionales antiguos la sede es desconocida. Evitar atribuir
+    # localía a un equipo sin evidencia; al reimportar se conserva el indicador real.
+    df.loc[seleccion & df["neutral"].isna(), "neutral"] = 1
 
     return df.reset_index(drop=True)
 

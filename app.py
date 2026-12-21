@@ -1,6 +1,6 @@
 # Actualizacion de imports
 # ==============================================================================
-# 📱 ULTIMATE AI V14 - Ligas de clubes (football-data.co.uk) + modo europeo
+# 📱 ULTIMATE AI V15 - Ligas de clubes (football-data.co.uk) + modo europeo
 # Ejecutar:  streamlit run app.py
 # ==============================================================================
 import importlib
@@ -43,8 +43,8 @@ from engine.config import (
 )
 from engine.elo_system import prob_cruzada
 
-st.set_page_config(page_title="Ultimate AI V14", page_icon="⚽", layout="centered")
-st.title("⚽ ULTIMATE AI V14")
+st.set_page_config(page_title="Ultimate AI V15", page_icon="⚽", layout="centered")
+st.title("⚽ ULTIMATE AI V15")
 st.caption("Dixon-Coles + Elo + Clasificador · Clubes + 🇵🇪 Liga 1 Perú + 🌎 Selecciones FIFA")
 
 LIGAS_EU = [n for n, c in LIGAS.items() if c["europa"]]
@@ -64,9 +64,11 @@ def ejecutar(fn, *args, **kw):
     return res
 
 
-@st.cache_data(show_spinner="Preparando competición (Elo-xG, features, modelos híbridos)...")
-def preparar_liga(codigo, half_life, _version="v14.8"):
+@st.cache_data(show_spinner="Preparando competición...", max_entries=32)
+def preparar_liga(codigo, half_life, _version="v15", corte=None):
     df = db.cargar_partidos(codigo)
+    if corte is not None and not df.empty:
+        df = df.loc[df["Date"] < pd.Timestamp(corte)].reset_index(drop=True)
     min_p = 80 if codigo in ("PER", "FIFA") else 200
     if len(df) < min_p:
         return None
@@ -98,11 +100,8 @@ with st.sidebar:
     else:
         liga_principal = st.selectbox("🏆 Liga (ranking y backtest)", list(LIGAS))
         torneo_fifa_principal = list(COMPETENCIAS_FIFA)[0]
-    casa_apuestas = st.selectbox("🏦 Casa de apuestas",
-                                 ["Betano (Pago Anticipado +2 goles)", "Betsafe (Perú / Mercados)", "Estándar (90 min)"],
-                                 index=0)
     st.divider()
-    ir_comb = st.button("🎯 Combinadas", use_container_width=True,
+    ir_comb = st.button("🎯 Combinadas", width="stretch",
                         help="Abre la pestaña de Escáner de Jornada, Partidos del Día y Armador de Combinadas")
 
 tab1, tab_comb, tab_bit, tab2, tab3, tab4, tab5 = st.tabs([
@@ -161,13 +160,13 @@ if not st.session_state.get("refresco_faltas_v2"):
 # ----------------------------------- DATOS ------------------------------------
 with tab4:
     with db.sesion() as con:
-        st.dataframe(db.resumen_por_liga(con), use_container_width=True, hide_index=True)
+        st.dataframe(db.resumen_por_liga(con), width="stretch", hide_index=True)
     sel = st.multiselect("Ligas a descargar / actualizar", list(LIGAS), default=list(LIGAS))
     c1, c2 = st.columns(2)
     extra = c1.slider("Temporadas europeas anteriores (además de las 2 últimas)", 0, 4, 0,
                       help="Más historial mejora la estabilidad del modelo en las ligas con CSV por temporada.")
     anios = c2.slider("Años de historial (Brasil, Argentina, Japón, China, EE. UU.)", 1, 8, 3)
-    if st.button("🔄 Descargar / actualizar", use_container_width=True):
+    if st.button("🔄 Descargar / actualizar", width="stretch"):
         with db.sesion() as con:
             r = ejecutar(lambda progreso: data_bot.ingestar_ligas(con, sel, extra, anios, progreso))
         if r:
@@ -177,7 +176,7 @@ with tab4:
     st.divider()
     st.markdown("#### 🌎 Selecciones Nacionales FIFA (Mundial, Copa América, Eurocopa, Eliminatorias, Nations League, Copa Oro, África, Asia)")
     anios_fifa = st.slider("Años de historial internacional FIFA a descargar", 2, 8, 4, key="sl_anios_fifa")
-    if st.button("🌍 Descargar / actualizar Selecciones FIFA", use_container_width=True):
+    if st.button("🌍 Descargar / actualizar Selecciones FIFA", width="stretch"):
         with db.sesion() as con:
             rf = ejecutar(lambda progreso: data_bot.ingestar_selecciones_fifa(con, anios=anios_fifa, progreso=progreso))
         if rf:
@@ -267,10 +266,19 @@ with tab1:
     home = c1.selectbox("🏠 Local:", eq_h, index=0)
     away = c2.selectbox("✈️ Visita:", eq_a, index=min(1, len(eq_a) - 1) if eq_a else 0)
     fecha = pd.Timestamp(st.date_input("📅 Fecha del partido", value=date.today()))
+    # Una consulta histórica solo puede entrenarse con partidos anteriores al día elegido.
+    corte_pred = min(fecha, pd.Timestamp(date.today()))
+    if P_h["df"]["Date"].max() >= corte_pred or P_a["df"]["Date"].max() >= corte_pred:
+        P_h = preparar_liga("FIFA" if es_modo_fifa else LIGAS[lig_h]["codigo"], half_life, corte=corte_pred.isoformat())
+        P_a = P_h if lig_a == lig_h else preparar_liga(LIGAS[lig_a]["codigo"], half_life, corte=corte_pred.isoformat())
+        if P_h is None or P_a is None:
+            st.warning("Historial anterior insuficiente para esa fecha.")
+            st.stop()
 
     fn_arbs = getattr(P_h["estado"], "arbitros_disponibles", None)
     arbs_disp = fn_arbs() if (not cross and not es_modo_fifa and callable(fn_arbs)) else []
     with st.expander("🎛️ Escenario (ajustes manuales y árbitro)"):
+        contexto_manual = st.checkbox("Aplicar ajustes de contexto internacional estimados", value=False) if es_modo_fifa else False
         st.caption("Si modificas los % de ataque/defensa se usa solo Dixon-Coles. El árbitro ajusta faltas y tarjetas.")
         arbitro_sel = st.selectbox("⚖️ Árbitro designado (opcional, ajusta faltas y tarjetas)",
                                    ["Promedio de la liga (sin especificar)"] + arbs_disp, index=0)
@@ -281,13 +289,13 @@ with tab1:
         def_a = s2.slider("Debilidad defensa visita %", -40, 40, 0)
         sigma = st.slider("Incertidumbre del modelo (σ)", 0.0, 0.30, 0.12, step=0.02)
 
-    with st.expander("💱 Comparar con cuotas y Gestión de Banca (Kelly / EV)"):
+    with st.expander("💱 Comparar con cuotas y EV experimental"):
         q1, q2, q3 = st.columns(3)
         o_h = q1.number_input("Cuota 1", 0.0, 100.0, 0.0, step=0.05)
         o_d = q2.number_input("Cuota X", 0.0, 100.0, 0.0, step=0.05)
         o_a = q3.number_input("Cuota 2", 0.0, 100.0, 0.0, step=0.05)
 
-    if st.button("🚀 CALCULAR PARTIDO", use_container_width=True):
+    if st.button("🚀 CALCULAR PARTIDO", width="stretch"):
         if home == away and not cross:
             st.error("⚠️ Selecciona equipos distintos.")
             st.stop()
@@ -310,12 +318,12 @@ with tab1:
             if es_modo_fifa and "mata" in str(fase_partido).lower():
                 tasa_emp = min(0.36, tasa_emp * 1.12)
             lam, mu = md.tasas_dc(P_h["dc"], home, away, neutral,
-                                  torneo_fifa=torneo_partido if es_modo_fifa else None,
+                                  torneo_fifa=torneo_partido if contexto_manual else None,
                                   fase_fifa=fase_partido if es_modo_fifa else "Grupos")
             rho = P_h["dc"]["rho"]
             p_elo = est_h.elo.prob_1x2(home, away, neutral, tasa_empate=tasa_emp)
-        lam *= math.exp((att_h + def_a) / 100.0)
-        mu *= math.exp((att_a + def_h) / 100.0)
+        lam *= (1 + att_h / 100.0) * (1 + def_a / 100.0)
+        mu *= (1 + att_a / 100.0) * (1 + def_h / 100.0)
         M = md.matriz(lam, mu, rho)
         p_dc = md.probs_1x2(M)
 
@@ -333,6 +341,7 @@ with tab1:
         else:
             p_fin, usado = w_dc * p_dc + (1 - w_dc) * p_lr, "Dixon-Coles + clasificador"
 
+        M = md.reconciliar_matriz(M, p_fin)
         # --- INCERTIDUMBRE ADAPTATIVA (Monte Carlo sin sesgo log-normal) ---
         n_h = est_h.n.get(home, 0)
         n_a = est_a.n.get(away, 0)
@@ -363,6 +372,7 @@ with tab1:
             else:
                 s_1x2.append(w_dc * p_dc_s + (1.0 - w_dc) * p_sec)
             mk_s = md.mercados_goles(Ms)
+            mk_s = md.mercados_goles(md.reconciliar_matriz(Ms, s_1x2[-1]))
             s_mk.append(mk_s)
             s_o25.append(mk_s["Over 2.5"])
 
@@ -389,18 +399,12 @@ with tab1:
                        "(ver el panel ⚖️). No hay datos propios para validarlo.")
 
         info_fifa_ctx = None
-        if es_modo_fifa:
+        if es_modo_fifa and contexto_manual:
             fn_ctx_f = getattr(md, "ajuste_contexto_seleccion", None)
             if callable(fn_ctx_f):
                 info_fifa_ctx = fn_ctx_f(home, away, torneo_nombre=torneo_partido, fase=fase_partido, neutral=neutral)
                 if info_fifa_ctx.get("activo") and info_fifa_ctx.get("resumen"):
                     st.info(info_fifa_ctx["resumen"])
-        else:
-            fn_alt = getattr(md, "ajuste_altura_peru", None)
-            if callable(fn_alt) and not neutral:
-                info_alt = fn_alt(home, away)
-                if info_alt.get("activo") and info_alt.get("resumen"):
-                    st.info(info_alt["resumen"])
 
         # ---- Ganador (todas las ligas, 90 min reglamentarios) ----
         for col, nombre, i in zip(st.columns(3), ["Local", "Empate", "Visita"], range(3)):
@@ -408,10 +412,11 @@ with tab1:
             col.caption(f"rango {lo[i] * 100:.0f}–{hi[i] * 100:.0f}%")
             col.progress(float(p_fin[i]))
 
-        if es_modo_fifa and info_fifa_ctx and info_fifa_ctx.get("es_matamata"):
+        if es_modo_fifa and "mata" in str(fase_partido).lower():
             fn_mm = getattr(md, "probabilidad_clasificacion_matamata", None)
             if callable(fn_mm):
-                mm = fn_mm(p_fin, home, away)
+                mm = fn_mm(p_fin, home, away, lam, mu)
+                st.caption("Escenario de partido único con prórroga proporcional y penales 50/50. Sin validar.")
                 st.markdown("#### 🏅 ¿Quién Clasifica a la Siguiente Ronda? (Mata-Mata: 90' + Prórroga + Penales)")
                 m1, m2 = st.columns(2)
                 m1.metric(f"Clasifica {home}", f"{mm['clasifica_h'] * 100:.1f}%",
@@ -436,32 +441,23 @@ with tab1:
                         "Cuota Justa Clasificar": mm["cuota_justa_clas_a"],
                     },
                 ]).set_index("Selección")
-                st.dataframe(df_mm, use_container_width=True)
+                st.dataframe(df_mm, width="stretch")
 
-        fn_pa = getattr(md, "beneficio_pago_anticipado_2g", None)
-        pa_info = fn_pa(M, p_fin) if callable(fn_pa) else None
-        if not basico and pa_info and casa_apuestas.startswith(("Betano", "Betsafe")):
-            nom_casa = "Betano" if casa_apuestas.startswith("Betano") else "Betsafe"
-            st.caption(
-                f"⚡ **Ventaja {nom_casa} (Pago Anticipado +2 goles en 1X2):** "
-                f"**{home[:16]}** sube a `{pa_info['prob_h_pa'] * 100:.1f}%` (`+{pa_info['bono_h_pp']:.1f} pp`, "
-                f"cuota justa `{pa_info['cuota_justa_h_pa']:.2f}`) · "
-                f"**{away[:16]}** sube a `{pa_info['prob_a_pa'] * 100:.1f}%` (`+{pa_info['bono_a_pp']:.1f} pp`, "
-                f"cuota justa `{pa_info['cuota_justa_a_pa']:.2f}`)."
-            )
 
         # ---- Goles (todas las ligas) ----
         st.markdown("#### ⚽ Goles")
         g1, g2, g3 = st.columns(3)
-        g1.metric(home[:14], f"{lam:.2f}")
-        g2.metric(away[:14], f"{mu:.2f}")
-        g3.metric("Total esperado", f"{lam + mu:.2f}")
+        goles_i, goles_j = np.indices(M.shape)
+        media_h, media_a = float((M * goles_i).sum()), float((M * goles_j).sum())
+        g1.metric(home[:14], f"{media_h:.2f}")
+        g2.metric(away[:14], f"{media_a:.2f}")
+        g3.metric("Total esperado", f"{media_h + media_a:.2f}")
         mk = md.mercados_goles(M)
 
         if basico:
             solo_goles = ["Over 1.5", "Under 1.5", "Over 2.5", "Under 2.5", "Over 3.5", "Under 3.5"]
             st.dataframe(pd.DataFrame({"Probabilidad %": {k: mk[k] * 100 for k in solo_goles}}).round(1),
-                         use_container_width=True)
+                         width="stretch")
         else:
             fn_rxg_h = getattr(est_h, "resumen_xg", None)
             fn_rxg_a = getattr(est_a, "resumen_xg", None)
@@ -485,7 +481,7 @@ with tab1:
                         },
                     ]).set_index("Equipo")
                     st.caption("Calidad de ocasiones reciente (xG post-partido integrado en Dixon-Coles y en el Clasificador):")
-                    st.dataframe(df_xg, use_container_width=True)
+                    st.dataframe(df_xg, width="stretch")
 
             comp = pd.DataFrame({"Local %": [p_elo[0], p_dc[0], p_lr[0]], "Empate %": [p_elo[1], p_dc[1], p_lr[1]],
                                  "Visita %": [p_elo[2], p_dc[2], p_lr[2]]},
@@ -500,60 +496,42 @@ with tab1:
                 comp.loc["Fusión Bayesiana (Modelo+Mercado)"] = bay_info["p_post"] * 100
                 comp.loc["Diferencia vs mercado (pp)"] = (p_fin - p_mkt) * 100
             st.markdown("#### 📊 Comparación de modelos")
-            st.dataframe(comp.round(1).fillna("-"), use_container_width=True)
+            st.dataframe(comp.round(1).fillna("-"), width="stretch")
 
             if min(o_h, o_d, o_a) > 1:
-                st.markdown("#### 💹 Valor Esperado (EV%) y Gestión de Banca (Kelly 1/4 Conservador)")
-                usar_pa = bool(pa_info and casa_apuestas.startswith(("Betano", "Betsafe")))
-                probs_ev = ([pa_info["prob_h_pa"], float(p_fin[1]), pa_info["prob_a_pa"]]
-                            if usar_pa else list(p_fin))
-                p_bay_base = bay_info["p_post"] if bay_info else p_fin
-                probs_bay = ([min(0.985, float(p_bay_base[0]) + pa_info["bono_h_pp"] / 100.0),
-                              float(p_bay_base[1]),
-                              min(0.985, float(p_bay_base[2]) + pa_info["bono_a_pp"] / 100.0)]
-                             if usar_pa else list(p_bay_base))
-                p25_ev = ([min(0.98, float(p25[0]) + pa_info["bono_h_pp"] / 100.0),
-                           float(p25[1]),
-                           min(0.98, float(p25[2]) + pa_info["bono_a_pp"] / 100.0)]
-                          if usar_pa else list(p25))
-                if bay_info:
-                    st.caption(
-                        f"⚖️ **Anclaje Bayesiano al Mercado:** pondera `{bay_info['w_modelo'] * 100:.0f}%` nuestro Ensemble "
-                        f"y `{bay_info['w_mercado'] * 100:.0f}%` la cuota desmargenada (según muestra `{min(n_h, n_a)} PJ` y consenso)."
-                    )
-                if usar_pa:
-                    st.caption(f"Incluye bono de **Pago Anticipado (+2 goles)** en **{casa_apuestas.split()[0]}** para `1` y `2`.")
+                st.markdown("#### 💹 Valor esperado estimado")
+                # Las cuotas ingresadas sirven como precio y referencia del mercado.
+                # El EV mostrado usa la probabilidad del modelo sin fusionar.
                 filas_ev = {}
-                for nom_m, p_m, p_b, p25_m, c_m in zip(
-                    ["Local (1)", "Empate (X)", "Visita (2)"], probs_ev, probs_bay, p25_ev, [o_h, o_d, o_a]
+                for nombre, p_mod, p_ref, cuota in zip(
+                    ("Local (1)", "Empate (X)", "Visita (2)"),
+                    p_fin, bay_info["p_post"], (o_h, o_d, o_a)
                 ):
-                    res_k = md.calcular_kelly_ev(p_m, p25_m, c_m)
-                    ev_bay = round((float(p_b) * float(c_m) - 1.0) * 100.0, 2)
-                    filas_ev[nom_m] = {
-                        "Cuota": c_m,
-                        "Prob. Efectiva %": round(p_m * 100, 1),
-                        "Prob. Bayesiana %": round(p_b * 100, 1),
-                        "EV Bayesiano %": ev_bay,
-                        **res_k,
+                    filas_ev[nombre] = {
+                        "Cuota": cuota,
+                        "Modelo %": round(float(p_mod) * 100, 1),
+                        "Mezcla con mercado %": round(float(p_ref) * 100, 1),
+                        "EV estimado del modelo %": round((float(p_mod) * cuota - 1) * 100, 2),
                     }
-                st.dataframe(pd.DataFrame(filas_ev).T, use_container_width=True)
+                st.caption("Estimaciones sin validar para apuestas reales. La mezcla utiliza estas mismas cuotas como referencia.")
+                st.dataframe(pd.DataFrame(filas_ev).T)
 
             st.dataframe(pd.DataFrame({"Probabilidad %": {k: v * 100 for k, v in mk.items()}}).round(1),
-                         use_container_width=True)
+                         width="stretch")
             st.caption(f"Over 2.5: {np.median(s_o25) * 100:.1f}% "
                        f"(rango {np.percentile(s_o25, 10) * 100:.0f}–{np.percentile(s_o25, 90) * 100:.0f}%)")
             doble = {"1X (local o empate)": p_fin[0] + p_fin[1], "X2 (visita o empate)": p_fin[1] + p_fin[2],
                      "12 (sin empate)": p_fin[0] + p_fin[2]}
             st.dataframe(pd.DataFrame({"Probabilidad %": {k: v * 100 for k, v in doble.items()}}).round(1),
-                         use_container_width=True)
+                         width="stretch")
 
             asiaticos = md.mercados_asiaticos(M, p_fin=p_fin, home=home[:14], away=away[:14])
             with st.expander("🌏 Coberturas Asiáticas y Draw No Bet (Empate No Acción)"):
                 st.caption("Draw No Bet (AH 0.0) y las líneas enteras/.25/.75 devuelven total o parcialmente el stake en caso de empate.")
                 st.write("**Hándicap Asiático y Draw No Bet**")
-                st.dataframe(asiaticos["handicap"].round(1), use_container_width=True)
+                st.dataframe(asiaticos["handicap"].round(1), width="stretch")
                 st.write("**Líneas de Goles Asiáticas**")
-                st.dataframe(asiaticos["goles"].round(1), use_container_width=True)
+                st.dataframe(asiaticos["goles"].round(1), width="stretch")
 
             st.markdown("#### 🎯 Marcadores más probables")
             ts = md.top_marcadores(M, 5)
@@ -628,7 +606,7 @@ with tab1:
             for _, df_ct in tablas_ct:
                 formato_ct = {col: "{:.1f}%" for col in df_ct.columns if "Over" in col}
                 formato_ct.update({"Esp. local": "{:.1f}", "Esp. visita": "{:.1f}", "Total": "{:.1f}"})
-                st.dataframe(df_ct.style.format(formato_ct, na_rep="-"), use_container_width=True)
+                st.dataframe(df_ct.style.format(formato_ct, na_rep="-"), width="stretch")
 
         # ---- Faltas y tarjetas por equipo (con factor árbitro bayesiano) ----
         if disp["faltas"] or disp["tarjetas"]:
@@ -685,27 +663,27 @@ with tab1:
                 equipo["Rojas"] = [rh, ra, rh + ra]
                 equipo["P(≥1 roja) %"] = [(1 - math.exp(-m)) * 100 for m in (rh, ra, rh + ra)]
 
-            st.dataframe(equipo.round(2).fillna("-"), use_container_width=True)
+            st.dataframe(equipo.round(2).fillna("-"), width="stretch")
             
             for nombre, probs in tot_tablas.items():
-                st.dataframe(pd.DataFrame(probs, index=[nombre]).style.format("{:.1f}%", na_rep="-"), use_container_width=True)
+                st.dataframe(pd.DataFrame(probs, index=[nombre]).style.format("{:.1f}%", na_rep="-"), width="stretch")
             
             with st.expander("📋 Líneas por equipo"):
                 for nombre, tabla in eq_tablas.items():
                     st.write(f"**{nombre}**")
-                    st.dataframe(tabla.style.format("{:.1f}%", na_rep="-"), use_container_width=True)
+                    st.dataframe(tabla.style.format("{:.1f}%", na_rep="-"), width="stretch")
 
         # ---- Resumen: Selecciones de mayor probabilidad y bajo riesgo (Top 2-3) ----
         top_riesgo = md.selecciones_bajo_riesgo(home, away, p_fin, s_1x2, mk, s_mk,
                                                 secundarios=sec_cands, basico=basico, max_picks=3,
                                                 penalizacion_consenso=consenso["penalizacion"])
         if top_riesgo:
-            st.markdown("#### 🛡️ Resumen: Opciones más probables y de bajo riesgo")
-            st.caption("Seleccionadas combinando alta probabilidad esperada, piso de seguridad en Monte Carlo (P10), "
+            st.markdown("#### 🛡️ Resumen: Opciones con mayor probabilidad estimada")
+            st.caption("Seleccionadas combinando alta probabilidad esperada, sensibilidad Monte Carlo (P10), "
                        "consenso entre modelos y diversificación entre categorías.")
             for col, pick in zip(st.columns(len(top_riesgo)), top_riesgo):
                 col.metric(pick["Selección"], f"{pick['Probabilidad'] * 100:.1f}%")
-                col.caption(f"{pick['Riesgo']} · Piso–Techo: {pick['P10'] * 100:.0f}–{pick['P90'] * 100:.0f}% "
+                col.caption(f"{pick['Riesgo']} · Sensibilidad P10–P90: {pick['P10'] * 100:.0f}–{pick['P90'] * 100:.0f}% "
                             f"· Cuota mín.: {pick['Cuota justa']:.2f}")
             df_riesgo = pd.DataFrame([
                 {
@@ -719,7 +697,7 @@ with tab1:
                 }
                 for p in top_riesgo
             ]).set_index("Selección")
-            st.dataframe(df_riesgo, use_container_width=True)
+            st.dataframe(df_riesgo, width="stretch")
 
 # --------------------------------- RANKING ------------------------------------
 with tab2:
@@ -747,7 +725,7 @@ with tab2:
         rk.index += 1
         st.caption("En Selecciones FIFA se combina el Ranking FIFA oficial con el Elo dinámico reciente." if es_modo_fifa
                    else "El Elo solo es comparable dentro de la misma liga.")
-        st.dataframe(rk, use_container_width=True)
+        st.dataframe(rk, width="stretch")
         st.bar_chart(rk.head(15).set_index("Equipo")["Elo"])
         with db.sesion() as con:
             db.guardar_elo(con, cod_activo_principal, est.elo.ratings, est.n)
@@ -772,7 +750,7 @@ with tab_comb:
                                 opciones_busq, default=def_busq, key="ligs_comb")
 
     b_busq, b_limp = st.columns([3, 1])
-    if b_busq.button("🔎 Buscar partidos del día", use_container_width=True):
+    if b_busq.button("🔎 Buscar partidos del día", width="stretch"):
         with st.spinner("Buscando partidos programados en las competiciones seleccionadas..."):
             with db.sesion() as con:
                 fn_busq = getattr(data_bot, "buscar_partidos_del_dia", None)
@@ -784,7 +762,7 @@ with tab_comb:
             st.warning("No se encontraron partidos programados en esa fecha para las competiciones seleccionadas. "
                        "Puedes probar ampliando el rango de días o agregar partidos manualmente abajo.")
 
-    if b_limp.button("🗑️ Vaciar lista", use_container_width=True):
+    if b_limp.button("🗑️ Vaciar lista", width="stretch"):
         st.session_state["partidos_jornada"] = []
 
     with st.expander("➕ Agregar partidos manualmente a la lista (ligas domésticas, Selecciones FIFA, Champions o Libertadores)"):
@@ -801,7 +779,7 @@ with tab_comb:
                 mc1, mc2, mc3 = st.columns([2, 2, 1])
                 mh = mc1.selectbox("Local", eqs_man, index=0, key="cm_h")
                 ma = mc2.selectbox("Visita", eqs_man, index=min(1, len(eqs_man) - 1), key="cm_a")
-                if mc3.button("➕ Añadir", use_container_width=True):
+                if mc3.button("➕ Añadir", width="stretch"):
                     if mh != ma:
                         nuevo = {"liga": lig_man, "codigo": cod_man, "codigo_a": cod_man,
                                  "fecha": fecha_jornada.strftime("%Y-%m-%d"),
@@ -834,7 +812,7 @@ with tab_comb:
                 mc1, mc2, mc3 = st.columns([2, 2, 1])
                 mh = mc1.selectbox("Local (Internacional)", eqs_ih, index=0, key="cm_ih")
                 ma = mc2.selectbox("Visita (Internacional)", eqs_ia, index=min(1, len(eqs_ia) - 1), key="cm_ia")
-                if mc3.button("➕ Añadir cruce", use_container_width=True):
+                if mc3.button("➕ Añadir cruce", width="stretch"):
                     if mh != ma or cod_ih != cod_ia:
                         elo_eh = EQUIPOS_INVITADOS[mh]["elo"] if cod_ih == "EXT" and mh in EQUIPOS_INVITADOS else None
                         elo_ea = EQUIPOS_INVITADOS[ma]["elo"] if cod_ia == "EXT" and ma in EQUIPOS_INVITADOS else None
@@ -861,9 +839,9 @@ with tab_comb:
              "Visita": p["visita"], "Origen": p.get("fuente", "")}
             for p in lista_actual
         ])
-        st.dataframe(df_prev, use_container_width=True, hide_index=True)
+        st.dataframe(df_prev, width="stretch", hide_index=True)
 
-        if st.button("📊 ANALIZAR PARTIDOS Y ARMAR COMBINADAS", use_container_width=True):
+        if st.button("📊 ANALIZAR PARTIDOS Y ARMAR COMBINADAS", width="stretch"):
             cods_unicos = sorted({
                 c for p in lista_actual
                 for c in (p.get("codigo"), p.get("codigo_a"))
@@ -871,8 +849,10 @@ with tab_comb:
             })
             mapa_ligas = {}
             for cod_u in cods_unicos:
-                mapa_ligas[cod_u] = (P_main if cod_u == cod_activo_principal
-                                     else preparar_liga(cod_u, half_life))
+                mapa_ligas[cod_u] = preparar_liga(cod_u, half_life, corte=min(pd.Timestamp(fecha_jornada), pd.Timestamp(date.today())).isoformat())
+            if any(p is None for p in mapa_ligas.values()):
+                st.warning("Falta historial anterior a la fecha para alguna competición.")
+                st.stop()
             res_scan = md.escanear_jornada(lista_actual, mapa_ligas, fecha_jornada, w_dc=w_dc, sigma=0.12)
 
             if res_scan.get("combinada"):
@@ -882,7 +862,7 @@ with tab_comb:
                     f"• {cb['Selección 1']}  \n"
                     f"• {cb['Selección 2']}  \n"
                     f"**Probabilidad conjunta:** `{cb['Probabilidad conjunta %']:.1f}%` "
-                    f"(Piso Monte Carlo P10: `{cb['Piso conjunto (P10) %']:.1f}%`) · "
+                    f"(Sensibilidad Monte Carlo P10: `{cb['Producto sensibilidad P10 %']:.1f}%`) · "
                     f"**Cuota justa:** `{cb['Cuota justa combinada']:.2f}` · "
                     f"**Cuota con valor (EV≥2%):** `{cb.get('Cuota con valor (EV≥2%)', cb['Cuota justa combinada']):.2f}`"
                 )
@@ -894,34 +874,16 @@ with tab_comb:
                     f"• {tr['Selección 2']}  \n"
                     f"• {tr['Selección 3']}  \n"
                     f"**Probabilidad conjunta:** `{tr['Probabilidad conjunta %']:.1f}%` "
-                    f"(Piso Monte Carlo P10: `{tr['Piso conjunto (P10) %']:.1f}%`) · "
+                    f"(Sensibilidad Monte Carlo P10: `{tr['Producto sensibilidad P10 %']:.1f}%`) · "
                     f"**Cuota justa:** `{tr['Cuota justa combinada']:.2f}` · "
                     f"**Cuota con valor (EV≥2%):** `{tr.get('Cuota con valor (EV≥2%)', tr['Cuota justa combinada']):.2f}`"
                 )
             if not res_scan["ranking"].empty:
-                st.markdown("#### 📊 Ranking de Seguridad de Todos los Partidos")
-                st.caption("Ordenados del más seguro al más riesgoso. Los marcados como 🔴 Partido Trampa se excluyen de las combinadas.")
-                st.dataframe(res_scan["ranking"], use_container_width=True, hide_index=True)
+                st.markdown("#### 📊 Ranking de probabilidades estimadas")
+                st.caption("Ordenados por estimaciones experimentales. Los marcados como 🔴 Partido Trampa se excluyen de las combinadas.")
+                st.dataframe(res_scan["ranking"], width="stretch", hide_index=True)
 
-            # ---- Sección final apartada: El Picante del Día (Cuota >= 5.00 para probar suerte) ----
-            lista_pic = res_scan.get("picantes") or ([res_scan["picante"]] if res_scan.get("picante") else [])
-            if lista_pic:
-                st.divider()
-                st.markdown("#### 🌶️ Zona Picante: El Boleto de Cuota 5.00+ (Probar Suerte / Cash Rápido)")
-                st.caption("🎲 **Juego recreativo totalmente apartado del modelo conservador:** combina selecciones de los partidos "
-                           "analizados (sin importar la cantidad de partidos necesarios o usando mercados combinados de goles + ganador) "
-                           "buscando superar la barrera de **Cuota 5.00** con la mejor probabilidad matemática disponible. "
-                           "Úsalo solo con un monto pequeño de diversión (*lotería deportiva*).")
-                for bp in lista_pic:
-                    lineas_sel = "  \n".join(f"• {s}" for s in bp["Selecciones"])
-                    st.warning(
-                        f"**{bp['Título']} ({bp['Cantidad de partidos']} partidos)**  \n"
-                        f"{lineas_sel}  \n"
-                        f"🔥 **Cuota justa combinada:** `{bp['Cuota justa combinada']:.2f}` "
-                        f"*(Ej.: apostando 10 unidades → retorno potencial de `{bp['Multiplicador x10']:.1f}` unidades)* · "
-                        f"**Probabilidad conjunta:** `{bp['Probabilidad conjunta %']:.1f}%` "
-                        f"(Piso Monte Carlo P10: `{bp['Piso conjunto (P10) %']:.1f}%`)"
-                    )
+
     else:
         st.info("Pulsa **🔎 Buscar partidos del día** arriba o abre **➕ Agregar partidos manualmente** para empezar.")
 
@@ -957,7 +919,7 @@ with tab_bit:
         b_prob = bn2.number_input("Prob. Modelo %", 1.0, 99.0, 58.0, step=1.0, key="bit_prob")
         b_stake = bn3.number_input("Stake (unidades)", 0.1, 100.0, 1.0, step=0.25, key="bit_stake")
         b_est = bn4.selectbox("Estado inicial", ["Pendiente", "Ganada", "Perdida", "Nula"], index=0, key="bit_est")
-        if st.button("💾 Guardar apuesta en Bitácora", use_container_width=True):
+        if st.button("💾 Guardar apuesta en Bitácora", width="stretch"):
             if b_partido and b_sel:
                 with db.sesion() as con:
                     db.registrar_apuesta(
@@ -970,14 +932,14 @@ with tab_bit:
 
     if not df_bit.empty:
         st.markdown("#### 📋 Historial de Apuestas Registradas")
-        st.dataframe(df_bit, use_container_width=True, hide_index=True)
+        st.dataframe(df_bit, width="stretch", hide_index=True)
 
         u1, u2, u3 = st.columns([2, 2, 1])
         ids_disp = df_bit["ID"].tolist()
         id_sel = u1.selectbox("ID de apuesta a actualizar", ids_disp, index=0, key="bit_id_upd")
         nuevo_est = u2.selectbox("Cambiar estado a", ["Ganada", "Perdida", "Nula", "Pendiente", "🗑️ Eliminar"],
                                  index=0, key="bit_nuevo_est")
-        if u3.button("✔️ Aplicar", use_container_width=True):
+        if u3.button("✔️ Aplicar", width="stretch"):
             with db.sesion() as con:
                 if nuevo_est.startswith("🗑️"):
                     db.eliminar_apuesta(con, id_sel)
@@ -1002,7 +964,7 @@ with tab3:
         n_test = b1.slider("Partidos de prueba", 100, max_t, min(380, max_t), step=20)
         bloque = b2.slider("Reentrenar cada (días)", 7, 90, 21, step=7)
         clave = (liga_principal, half_life, w_dc, n_test, bloque, len(df))
-        if st.button("▶️ Ejecutar backtest", use_container_width=True):
+        if st.button("▶️ Ejecutar backtest", width="stretch"):
             barra = st.progress(0.0)
             st.session_state["bt"] = (clave, bt.correr_backtest(df, feats, half_life, w_dc, n_test, bloque,
                                                                 progreso=barra.progress))
@@ -1020,17 +982,31 @@ with tab3:
             tabla = pd.DataFrame({k: bt.metricas(v[sel_], y[sel_]) for k, v in mods.items()}).T
             st.caption(f"Partidos evaluados: {int(sel_.sum())}" + ("" if usar_m else " · sin cuotas para comparar"))
             st.dataframe(tabla.style.format({"Log Loss": "{:.4f}", "Brier": "{:.4f}", "Accuracy": "{:.1%}"}),
-                         use_container_width=True)
+                         width="stretch")
             st.caption("Menor Log Loss y Brier = mejor. Si no superas a las cuotas, no tienes ventaja sobre el mercado.")
             cal = bt.tabla_calibracion(R["ens"][sel_], y[sel_])
             st.markdown("#### Curva de calibración (Ensemble)")
             st.line_chart(cal.set_index("Predicho")[["Observado", "Ideal"]])
-            st.dataframe(cal[["Predicho", "Observado", "N"]].round(3), use_container_width=True)
+            st.dataframe(cal[["Predicho", "Observado", "N"]].round(3), width="stretch")
+            evaluacion_cal = bt.evaluar_calibracion_temporal(R["ens"], y)
+            if evaluacion_cal is not None:
+                st.markdown("#### Prueba temporal de calibración")
+                st.caption(
+                    f"Temperatura {evaluacion_cal['temperatura']:.3f} ajustada con "
+                    f"{evaluacion_cal['n_ajuste']} predicciones iniciales. "
+                    f"Evaluada en las {evaluacion_cal['n_prueba']} posteriores. "
+                    "Este ajuste es experimental y no se aplica a las predicciones de la interfaz."
+                )
+                st.dataframe(pd.DataFrame({
+                    "Original": evaluacion_cal["original"],
+                    "Calibrado": evaluacion_cal["calibrado"],
+                }).T)
 
             if usar_m and "cuotas" in R:
                 st.markdown("#### 💰 Simulación Financiera (ROI / Yield, Unidades y Drawdown)")
-                st.caption("Simula apostar 1 unidad (o Kelly 1/4) cuando la probabilidad del modelo supera el umbral "
-                           "y tiene Valor Esperado positivo (EV = P × Cuota - 1) frente a las cuotas históricas.")
+                st.caption("Simulación histórica con unidades planas y Kelly fraccionario. "
+                           "Las cuotas pueden ser de cierre y no estar disponibles al decidir. "
+                           "Los umbrales ajustados aquí requieren una prueba posterior independiente.")
                 f1, f2 = st.columns(2)
                 ev_min_pct = f1.slider("EV mínimo para apostar (%)", 0.0, 15.0, 2.0, step=0.5)
                 prob_min_pct = f2.slider("Probabilidad mínima del modelo (%)", 40.0, 80.0, 55.0, step=5.0)
@@ -1040,7 +1016,7 @@ with tab3:
                                               ev_min=ev_min_pct / 100.0, prob_min=prob_min_pct / 100.0)
                     res_fin[nom_mod] = sim["resumen"]
                     curvas_fin[nom_mod] = sim["curva"]
-                st.dataframe(pd.DataFrame(res_fin).T, use_container_width=True)
+                st.dataframe(pd.DataFrame(res_fin).T, width="stretch")
                 max_len = max(len(c) for c in curvas_fin.values())
                 df_curvas = pd.DataFrame({
                     k: np.pad(c, (0, max_len - len(c)), mode="edge") for k, c in curvas_fin.items()
@@ -1051,19 +1027,20 @@ with tab3:
 # -------------------------------- METODOLOGÍA ---------------------------------
 with tab5:
     st.markdown(f"""
-**Fuente única:** football-data.co.uk, sin APIs ni claves. Premier, Championship, Bundesliga, La Liga y Serie A
-(CSV por temporada) y Brasil, Argentina, Japón, China y EE. UU. (XLSX con todas las temporadas). No hay selecciones.
+**Datos:** Football Data, international_results y fuentes públicas adicionales según la competición.
+La cobertura de estadísticas varía. Los registros antiguos sin procedencia de xG se ignoran para ese indicador.
 
-**Dixon-Coles:** ataque y defensa por equipo, nivel de goles de la liga, ventaja de local, `ρ` para marcadores bajos y
-decaimiento temporal (vida media {half_life} días). De su matriz salen 1X2, Over/Under, BTTS y marcadores.
+**Dixon-Coles:** estima tasas de goles con resultados históricos, localía y corrección de marcadores bajos.
+La vida media del peso temporal es de {half_life} días.
 
-**Elo + clasificador logístico:** features sin fuga de información (EWMA local/visita, forma, descanso).
-Ensemble: {w_dc:.0%} Dixon-Coles y {1 - w_dc:.0%} del otro modelo.
+**Clasificador:** combina regresión logística y árboles con variables históricas. Para sedes neutrales y cruces
+entre ligas se utiliza Elo como segundo modelo. La mezcla actual usa {w_dc:.0%} Dixon-Coles.
+La matriz se ajusta para que sus resultados 1X2 coincidan con la mezcla.
 
-**Partido europeo entre ligas:** cada equipo conserva sus parámetros de su liga y se suma un ajuste por la fuerza
-relativa de la liga (puntos Elo). Ese ajuste es un **supuesto tuyo**, no un dato: los archivos no tienen partidos
-entre ligas. Úsalo como escenario, no como pronóstico validado.
+**Entre ligas:** la fuerza relativa es un supuesto editable. Los partidos nacionales por sí solos
+no identifican la diferencia entre ligas.
 
-**Límites:** sin alineaciones, lesiones ni xG real, lo realista es acercarse a las cuotas de cierre, no batirlas. Brasil,
-Argentina, Japón, China y EE. UU. no traen córners ni tiros en estos archivos.
+**Sensibilidad:** los percentiles Monte Carlo dependen de perturbaciones elegidas manualmente.
+No representan intervalos de confianza validados. Las estimaciones de mercados secundarios y de clasificación
+siguen siendo experimentales. El backtest histórico no demuestra una ventaja económica futura.
 """)

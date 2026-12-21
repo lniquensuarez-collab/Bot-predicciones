@@ -131,7 +131,8 @@ class Estado:
             "sot_diff": diff("ST"),
             "cor_diff": diff("C"),
             "dom_diff": dom_h - dom_a,
-            "luck_xg_diff": (gf_h - xgf_h) - (gf_a - xgf_a),
+            "luck_xg_diff": ((gf_h - self.valor(h, "H", "xGF")) if not np.isnan(self.valor(h, "H", "xGF")) else 0.0)
+                            - ((gf_a - self.valor(a, "A", "xGF")) if not np.isnan(self.valor(a, "A", "xGF")) else 0.0),
             "volatilidad_goles": 0.5 * (gf_h + gc_h + gf_a + gc_a),
             "form_diff": sum(self.pts.get(h, [])[-5:]) - sum(self.pts.get(a, [])[-5:]),
             "momentum_diff": _momentum(h) - _momentum(a),
@@ -153,10 +154,10 @@ class Estado:
         h, a = r["HomeTeam"], r["AwayTeam"]
         gl, gv = float(r["FTHG"]), float(r["FTAG"])
         xgh, xga = _f(r, "xGH"), _f(r, "xGA")
-        vh = {"GF": gl, "GC": gv, "xGF": gl if np.isnan(xgh) else xgh, "xGA": gv if np.isnan(xga) else xga,
+        vh = {"GF": gl, "GC": gv, "xGF": xgh, "xGA": xga,
               "ST": _f(r, "HST"), "STA": _f(r, "AST"), "C": _f(r, "HC"), "CA": _f(r, "AC"),
               "F": _f(r, "HF"), "FA": _f(r, "AF"), "Y": _f(r, "HY"), "YA": _f(r, "AY"), "R": _f(r, "HR"), "RA": _f(r, "AR")}
-        va = {"GF": gv, "GC": gl, "xGF": gv if np.isnan(xga) else xga, "xGA": gl if np.isnan(xgh) else xgh,
+        va = {"GF": gv, "GC": gl, "xGF": xga, "xGA": xgh,
               "ST": _f(r, "AST"), "STA": _f(r, "HST"), "C": _f(r, "AC"), "CA": _f(r, "HC"),
               "F": _f(r, "AF"), "FA": _f(r, "HF"), "Y": _f(r, "AY"), "YA": _f(r, "HY"), "R": _f(r, "AR"), "RA": _f(r, "HR")}
 
@@ -185,7 +186,8 @@ class Estado:
                     rs[s_k] += v_tot
                     rs[f"n_{s_k}"] += 1
 
-        self.elo.update(h, a, gl, gv, xg_l=xgh, xg_v=xga)
+        neutral = r.get("neutral", 0) == 1
+        self.elo.update(h, a, gl, gv, xg_l=xgh, xg_v=xga, neutral=neutral)
         ph, pa = {"H": (3, 0), "D": (1, 1), "A": (0, 3)}[r["FTR"]]
         self.pts.setdefault(h, []).append(ph)
         self.pts.setdefault(a, []).append(pa)
@@ -207,12 +209,17 @@ def esperado_conteo_cruzado(est_h, est_a, h, a, favor, contra):
 
 
 def construir_features(df, alpha=0.25):
-    """Recorre los partidos en orden cronológico: extrae features ANTES de actualizar el estado."""
+    """Todos los partidos de un día usan el estado anterior a ese día."""
+    if not df["Date"].is_monotonic_increasing:
+        raise ValueError("Los partidos deben estar ordenados por fecha")
     est = Estado(alpha=alpha)
     filas = []
-    for r in df.to_dict("records"):
-        filas.append(est.features(r["HomeTeam"], r["AwayTeam"], r["Date"]))
-        est.update(r)
+    for fecha, grupo in df.groupby(df["Date"].dt.normalize(), sort=False):
+        registros = grupo.to_dict("records")
+        for r in registros:
+            filas.append(est.features(r["HomeTeam"], r["AwayTeam"], fecha))
+        for r in registros:
+            est.update(r)
     return pd.DataFrame(filas, index=df.index), est
 
 

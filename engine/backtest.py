@@ -1,6 +1,7 @@
 """Backtest walk-forward: en cada bloque se reentrena solo con el pasado."""
 import numpy as np
 import pandas as pd
+from scipy.optimize import minimize_scalar
 
 from .elo_system import esperado_a_1x2
 from .features import FEATS
@@ -23,6 +24,34 @@ def tabla_calibracion(P, y):
          .agg(Predicho=("p", "mean"), Observado=("o", "mean"), N=("o", "size")).reset_index(drop=True))
     t["Ideal"] = t["Predicho"]
     return t
+
+
+def aplicar_temperatura(P, temperatura):
+    """Escala logits de probabilidades 1X2 manteniendo suma uno."""
+    if not np.isfinite(temperatura) or temperatura <= 0:
+        raise ValueError("Temperatura inválida")
+    logits = np.log(np.clip(np.asarray(P, dtype=float), 1e-12, 1)) / temperatura
+    logits -= logits.max(axis=1, keepdims=True)
+    p = np.exp(logits)
+    return p / p.sum(axis=1, keepdims=True)
+
+
+def evaluar_calibracion_temporal(P, y, fraccion=0.35, minimo=50):
+    """Ajusta en el tramo inicial y evalúa en el tramo posterior, en orden temporal."""
+    P, y = np.asarray(P, float), np.asarray(y, int)
+    corte = int(len(y) * fraccion)
+    if corte < minimo or len(y) - corte < minimo:
+        return None
+    def perdida(log_t):
+        p = aplicar_temperatura(P[:corte], np.exp(log_t))
+        return -np.log(p[np.arange(corte), y[:corte]]).mean()
+    ajuste = minimize_scalar(perdida, bounds=(np.log(0.5), np.log(3.0)), method="bounded")
+    if not ajuste.success:
+        return None
+    t = float(np.exp(ajuste.x))
+    return {"temperatura": t, "n_ajuste": corte, "n_prueba": len(y) - corte,
+            "original": metricas(P[corte:], y[corte:]),
+            "calibrado": metricas(aplicar_temperatura(P[corte:], t), y[corte:])}
 
 
 def simular_apuestas(P, cuotas, y, ev_min=0.02, prob_min=0.55, kelly_frac=0.25):
@@ -96,7 +125,8 @@ def correr_backtest(df, feats, half_life, w_dc, n_test, bloque_dias=21, progreso
     for k, b in enumerate(ids):
         te = np.where(bloque_id == b)[0]
         te = te[te >= ini]
-        corte = te[0]
+        # El corte es el inicio del día, incluso si el test empieza a mitad del día.
+        corte = int(df["Date"].searchsorted(df["Date"].iloc[te[0]].normalize()))
 
         fecha_ref = df["Date"].iloc[corte]
         dc = ajustar_dc(df.iloc[:corte], fecha_ref, half_life, p0_prev=dc_prev)
@@ -112,11 +142,13 @@ def correr_backtest(df, feats, half_life, w_dc, n_test, bloque_dias=21, progreso
         tasa_emp = float(freq_base[1])
 
         for i in te:
-            lam, mu = tasas_dc(dc, homes[i], aways[i])
+            neutral = bool(df["neutral"].iloc[i] == 1) if "neutral" in df else False
+            lam, mu = tasas_dc(dc, homes[i], aways[i], neutral=neutral)
             P_dc.append(probs_1x2(matriz(lam, mu, dc["rho"])))
         P_lr.append(predecir_lr(lr, feats.iloc[te][FEATS]))
         P_base.extend([freq_base] * len(te))
-        diff_b = elo_diffs[te] + ventaja_elo
+        localia = 1 - df["neutral"].iloc[te].fillna(0).to_numpy(float) if "neutral" in df else 1
+        diff_b = elo_diffs[te] + ventaja_elo * localia
         P_elo.append(esperado_a_1x2(1.0 / (1.0 + 10.0 ** (-diff_b / 400.0)), tasa_empate=tasa_emp))
         idxs.extend(te)
         if progreso:
@@ -126,7 +158,9 @@ def correr_backtest(df, feats, half_life, w_dc, n_test, bloque_dias=21, progreso
     P_dc, P_lr, P_elo = np.array(P_dc), np.vstack(P_lr), np.vstack(P_elo)
     cols_c = ["cuota_l", "cuota_e", "cuota_v"]
     cuotas = df[cols_c].iloc[idxs].to_numpy(float) if all(c in df.columns for c in cols_c) else np.full((len(idxs), 3), np.nan)
+    neutral_test = (df["neutral"].iloc[idxs].to_numpy() == 1) if "neutral" in df else np.zeros(len(idxs), bool)
+    secundario = np.where(neutral_test[:, None], P_elo, P_lr)
     return {"y": y_all[idxs], "base": np.array(P_base), "elo": P_elo,
-            "dc": P_dc, "lr": P_lr, "ens": w_dc * P_dc + (1 - w_dc) * P_lr,
+            "dc": P_dc, "lr": P_lr, "ens": w_dc * P_dc + (1 - w_dc) * secundario,
             "mercado": df[["mH", "mD", "mA"]].iloc[idxs].to_numpy(),
             "cuotas": cuotas}
