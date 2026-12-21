@@ -15,12 +15,6 @@ HEADERS = {"User-Agent": "Mozilla/5.0 (futbol_ai)"}
 OBLIGATORIAS = ["Date", "HomeTeam", "AwayTeam", "FTHG", "FTAG"]
 ODDS = [("PSCH", "PSCD", "PSCA"), ("AvgCH", "AvgCD", "AvgCA"), ("B365CH", "B365CD", "B365CA"),
         ("PH", "PD", "PA"), ("AvgH", "AvgD", "AvgA"), ("B365H", "B365D", "B365A")]
-ODDS_OU = [("PC>2.5", "PC<2.5"), ("AvgC>2.5", "AvgC<2.5"), ("B365C>2.5", "B365C<2.5"),
-           ("P>2.5", "P<2.5"), ("Avg>2.5", "Avg<2.5"), ("B365>2.5", "B365<2.5")]
-
-
-def _arb(v):
-    return v.strip() if isinstance(v, str) and v.strip() else None
 
 
 def _num(x):
@@ -84,14 +78,7 @@ def _filas(d, codigo, temporada=None):
             vacio = cuotas.isna().any(axis=1)
             cuotas.loc[vacio] = cand.loc[vacio]
 
-    ou = pd.DataFrame(np.nan, index=d.index, columns=["o", "u"])
-    for co, cu in ODDS_OU:                # Over/Under 2.5: cierre de Pinnacle primero, luego promedio y Bet365
-        if co in d.columns and cu in d.columns:
-            cand = pd.DataFrame({"o": col(co), "u": col(cu)})
-            vacio = ou.isna().any(axis=1)
-            ou.loc[vacio] = cand.loc[vacio]
-
-    cols = {c: col(c) for c in ["HS", "AS", "HST", "AST", "HC", "AC", "HF", "AF", "HY", "AY", "HR", "AR", "HTHG", "HTAG"]}
+    cols = {c: col(c) for c in ["HS", "AS", "HST", "AST", "HC", "AC", "HF", "AF", "HY", "AY", "HR", "AR"]}
     filas = []
     for i, r in d.iterrows():
         f = r["Date"].strftime("%Y-%m-%d")
@@ -106,9 +93,7 @@ def _filas(d, codigo, temporada=None):
             faltas_l=_num(cols["HF"][i]), faltas_v=_num(cols["AF"][i]),
             amarillas_l=_num(cols["HY"][i]), amarillas_v=_num(cols["AY"][i]),
             rojas_l=_num(cols["HR"][i]), rojas_v=_num(cols["AR"][i]),
-            cuota_l=_num(cuotas.at[i, "l"]), cuota_e=_num(cuotas.at[i, "e"]), cuota_v=_num(cuotas.at[i, "v"]),
-            ht_l=_num(cols["HTHG"][i]), ht_v=_num(cols["HTAG"][i]), arbitro=_arb(r.get("Referee")),
-            ou_o=_num(ou.at[i, "o"]), ou_u=_num(ou.at[i, "u"])))
+            cuota_l=_num(cuotas.at[i, "l"]), cuota_e=_num(cuotas.at[i, "e"]), cuota_v=_num(cuotas.at[i, "v"])))
     return filas
 
 

@@ -29,10 +29,8 @@ LIGAS = {
     "🇺🇸 Estados Unidos": dict(codigo="USA", fuente="xlsx", europa=False, fuerza=0),
 }
 
-# Conversión puntos Elo -> desplazamiento en escala log de ataque/defensa (se suma a ambos). Calibrada para que
-# Dixon-Coles mueva la expectativa de resultado lo mismo que Elo (ver models.elo_a_log_teorico: ≈0.0021-0.0023
-# según el nivel de goles de la liga). El valor anterior (0.00115) movía solo ~la mitad que Elo.
-ELO_A_LOG = 0.0021
+# 1 punto Elo de diferencia entre ligas ≈ 0.00115 en escala log de ataque/defensa (aproximación)
+ELO_A_LOG = 0.00115
 
 
 def temporadas_recientes(n):

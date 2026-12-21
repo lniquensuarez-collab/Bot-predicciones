@@ -15,8 +15,7 @@ CREATE TABLE IF NOT EXISTS partidos (
     goles_l INTEGER, goles_v INTEGER, resultado TEXT,
     tiros_l REAL, tiros_v REAL, tiros_p_l REAL, tiros_p_v REAL, corners_l REAL, corners_v REAL,
     cuota_l REAL, cuota_e REAL, cuota_v REAL,
-    faltas_l REAL, faltas_v REAL, amarillas_l REAL, amarillas_v REAL, rojas_l REAL, rojas_v REAL,
-    ht_l REAL, ht_v REAL, arbitro TEXT, ou_o REAL, ou_u REAL
+    faltas_l REAL, faltas_v REAL, amarillas_l REAL, amarillas_v REAL, rojas_l REAL, rojas_v REAL
 );
 CREATE INDEX IF NOT EXISTS idx_partidos_comp_fecha ON partidos(competicion, fecha);
 CREATE TABLE IF NOT EXISTS elo_actual (
@@ -31,14 +30,12 @@ CREATE TABLE IF NOT EXISTS ingestas (
 COLS = ["id", "tipo", "competicion", "temporada", "fecha", "local", "visita", "goles_l", "goles_v",
         "resultado", "tiros_l", "tiros_v", "tiros_p_l", "tiros_p_v", "corners_l", "corners_v",
         "cuota_l", "cuota_e", "cuota_v", "faltas_l", "faltas_v", "amarillas_l", "amarillas_v",
-        "rojas_l", "rojas_v", "ht_l", "ht_v", "arbitro", "ou_o", "ou_u"]
-COLS_TEXTO = {"id", "tipo", "competicion", "temporada", "fecha", "local", "visita", "resultado", "arbitro"}
+        "rojas_l", "rojas_v"]
 
 MAPA = {"fecha": "Date", "local": "HomeTeam", "visita": "AwayTeam", "goles_l": "FTHG", "goles_v": "FTAG",
         "resultado": "FTR", "tiros_l": "HS", "tiros_v": "AS", "tiros_p_l": "HST", "tiros_p_v": "AST",
         "corners_l": "HC", "corners_v": "AC", "faltas_l": "HF", "faltas_v": "AF", "amarillas_l": "HY",
-        "amarillas_v": "AY", "rojas_l": "HR", "rojas_v": "AR", "temporada": "Season", "competicion": "Competicion",
-        "ht_l": "HTHG", "ht_v": "HTAG", "arbitro": "Referee"}
+        "amarillas_v": "AY", "rojas_l": "HR", "rojas_v": "AR", "temporada": "Season", "competicion": "Competicion"}
 
 
 def conectar(path=None):
@@ -55,7 +52,7 @@ def _migrar(con):
     existentes = {r[1] for r in con.execute("PRAGMA table_info(partidos)")}
     for c in COLS:
         if c not in existentes:
-            con.execute(f"ALTER TABLE partidos ADD COLUMN {c} {'TEXT' if c in COLS_TEXTO else 'REAL'}")
+            con.execute(f"ALTER TABLE partidos ADD COLUMN {c} REAL")
     con.commit()
 
 
@@ -118,15 +115,10 @@ def cargar_partidos(competicion, con=None):
     with np.errstate(divide="ignore", invalid="ignore"):
         inv = 1.0 / cuotas
         prob = inv / inv.sum(axis=1, keepdims=True)
-    ou = df[["ou_o", "ou_u"]].apply(pd.to_numeric, errors="coerce").to_numpy()
-    with np.errstate(divide="ignore", invalid="ignore"):
-        inv_ou = 1.0 / ou
-        p_ou = inv_ou / inv_ou.sum(axis=1, keepdims=True)
     df = df.rename(columns=MAPA)
     df[["mH", "mD", "mA"]] = prob
-    df[["mO", "mU"]] = p_ou          # prob. implícita Over/Under 2.5 sin margen proporcional (NaN si no hay cuota)
     df["Date"] = pd.to_datetime(df["Date"])
-    for c in ["HS", "AS", "HST", "AST", "HC", "AC", "HF", "AF", "HY", "AY", "HR", "AR", "HTHG", "HTAG"]:
+    for c in ["HS", "AS", "HST", "AST", "HC", "AC", "HF", "AF", "HY", "AY", "HR", "AR"]:
         df[c] = pd.to_numeric(df[c], errors="coerce")
     return df.reset_index(drop=True)
 
@@ -146,5 +138,5 @@ def total_partidos(con):
 def resumen_por_liga(con):
     return pd.read_sql_query(
         "SELECT competicion AS Liga, COUNT(*) AS Partidos, MIN(fecha) AS Desde, MAX(fecha) AS Hasta, "
-        "COUNT(tiros_p_l) AS 'Con tiros a puerta', COUNT(faltas_l) AS 'Con faltas', COUNT(amarillas_l) AS 'Con tarjetas', COUNT(cuota_l) AS 'Con cuotas', COUNT(ht_l) AS 'Con 1er tiempo', COUNT(arbitro) AS 'Con árbitro', COUNT(ou_o) AS 'Con cuotas O/U' "
+        "COUNT(tiros_p_l) AS 'Con tiros a puerta', COUNT(faltas_l) AS 'Con faltas', COUNT(amarillas_l) AS 'Con tarjetas', COUNT(cuota_l) AS 'Con cuotas' "
         "FROM partidos GROUP BY competicion ORDER BY competicion", con)
