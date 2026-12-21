@@ -16,7 +16,7 @@ CREATE TABLE IF NOT EXISTS partidos (
     tiros_l REAL, tiros_v REAL, tiros_p_l REAL, tiros_p_v REAL, corners_l REAL, corners_v REAL,
     cuota_l REAL, cuota_e REAL, cuota_v REAL,
     faltas_l REAL, faltas_v REAL, amarillas_l REAL, amarillas_v REAL, rojas_l REAL, rojas_v REAL,
-    arbitro TEXT, xg_l REAL, xg_v REAL
+    ht_l REAL, ht_v REAL, arbitro TEXT, ou_o REAL, ou_u REAL
 );
 CREATE INDEX IF NOT EXISTS idx_partidos_comp_fecha ON partidos(competicion, fecha);
 CREATE TABLE IF NOT EXISTS elo_actual (
@@ -26,31 +26,19 @@ CREATE TABLE IF NOT EXISTS elo_actual (
 CREATE TABLE IF NOT EXISTS ingestas (
     id INTEGER PRIMARY KEY AUTOINCREMENT, fuente TEXT, detalle TEXT, filas INTEGER, fecha TEXT
 );
-CREATE TABLE IF NOT EXISTS bitacora_apuestas (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    fecha TEXT NOT NULL,
-    competicion TEXT,
-    partido TEXT NOT NULL,
-    seleccion TEXT NOT NULL,
-    casa TEXT,
-    cuota REAL NOT NULL,
-    prob_modelo REAL,
-    stake_unidades REAL NOT NULL DEFAULT 1.0,
-    estado TEXT NOT NULL DEFAULT 'Pendiente',
-    creado TEXT
-);
 """
 
 COLS = ["id", "tipo", "competicion", "temporada", "fecha", "local", "visita", "goles_l", "goles_v",
         "resultado", "tiros_l", "tiros_v", "tiros_p_l", "tiros_p_v", "corners_l", "corners_v",
         "cuota_l", "cuota_e", "cuota_v", "faltas_l", "faltas_v", "amarillas_l", "amarillas_v",
-        "rojas_l", "rojas_v", "arbitro", "xg_l", "xg_v"]
+        "rojas_l", "rojas_v", "ht_l", "ht_v", "arbitro", "ou_o", "ou_u"]
+COLS_TEXTO = {"id", "tipo", "competicion", "temporada", "fecha", "local", "visita", "resultado", "arbitro"}
 
 MAPA = {"fecha": "Date", "local": "HomeTeam", "visita": "AwayTeam", "goles_l": "FTHG", "goles_v": "FTAG",
         "resultado": "FTR", "tiros_l": "HS", "tiros_v": "AS", "tiros_p_l": "HST", "tiros_p_v": "AST",
         "corners_l": "HC", "corners_v": "AC", "faltas_l": "HF", "faltas_v": "AF", "amarillas_l": "HY",
         "amarillas_v": "AY", "rojas_l": "HR", "rojas_v": "AR", "temporada": "Season", "competicion": "Competicion",
-        "arbitro": "Referee", "xg_l": "xGH", "xg_v": "xGA"}
+        "ht_l": "HTHG", "ht_v": "HTAG", "arbitro": "Referee"}
 
 
 def conectar(path=None):
@@ -67,8 +55,7 @@ def _migrar(con):
     existentes = {r[1] for r in con.execute("PRAGMA table_info(partidos)")}
     for c in COLS:
         if c not in existentes:
-            tipo_col = "TEXT" if c == "arbitro" else "REAL"
-            con.execute(f"ALTER TABLE partidos ADD COLUMN {c} {tipo_col}")
+            con.execute(f"ALTER TABLE partidos ADD COLUMN {c} {'TEXT' if c in COLS_TEXTO else 'REAL'}")
     con.commit()
 
 
@@ -117,29 +104,6 @@ def registrar_ingesta(con, fuente, detalle, filas):
     con.commit()
 
 
-def desmargenar_cuotas(cuotas):
-    """Elimina el margen de la casa de apuestas (overround) mediante el método exponencial (Power Method),
-    que corrige el sesgo favorito-longshot mejor que la normalización proporcional."""
-    c = np.asarray(cuotas, dtype=float)
-    unidim = c.ndim == 1
-    if unidim:
-        c = c[np.newaxis, :]
-    out = np.full_like(c, np.nan, dtype=float)
-    ok = np.all(np.isfinite(c) & (c > 1.0), axis=1)
-    if np.any(ok):
-        q = 1.0 / c[ok]
-        log_q = np.log(q)
-        k = np.ones((q.shape[0], 1), dtype=float)
-        for _ in range(5):
-            qk = q ** k
-            f = qk.sum(axis=1, keepdims=True) - 1.0
-            df = (qk * log_q).sum(axis=1, keepdims=True)
-            k = np.clip(k - f / np.where(np.abs(df) > 1e-12, df, -1.0), 0.1, 5.0)
-        p = q ** k
-        out[ok] = p / p.sum(axis=1, keepdims=True)
-    return out[0] if unidim else out
-
-
 def cargar_partidos(competicion, con=None):
     """DataFrame con nombres estándar del motor (HomeTeam, FTHG, ...) de UNA liga, en orden cronológico."""
     propio = con is None
@@ -151,31 +115,19 @@ def cargar_partidos(competicion, con=None):
     if df.empty:
         return df
     cuotas = df[["cuota_l", "cuota_e", "cuota_v"]].apply(pd.to_numeric, errors="coerce").to_numpy()
-    prob = desmargenar_cuotas(cuotas)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        inv = 1.0 / cuotas
+        prob = inv / inv.sum(axis=1, keepdims=True)
+    ou = df[["ou_o", "ou_u"]].apply(pd.to_numeric, errors="coerce").to_numpy()
+    with np.errstate(divide="ignore", invalid="ignore"):
+        inv_ou = 1.0 / ou
+        p_ou = inv_ou / inv_ou.sum(axis=1, keepdims=True)
     df = df.rename(columns=MAPA)
     df[["mH", "mD", "mA"]] = prob
+    df[["mO", "mU"]] = p_ou          # prob. implícita Over/Under 2.5 sin margen proporcional (NaN si no hay cuota)
     df["Date"] = pd.to_datetime(df["Date"])
-    for c in ["HS", "AS", "HST", "AST", "HC", "AC", "HF", "AF", "HY", "AY", "HR", "AR", "xGH", "xGA"]:
-        if c in df.columns:
-            df[c] = pd.to_numeric(df[c], errors="coerce")
-        else:
-            df[c] = np.nan
-
-    # Si faltan xGH/xGA pero hay tiros a puerta (HST/AST), calcula xG empírico por calidad de volumen ofensivo
-    # calibrado a la media de goles de la liga para no sesgar el intercepto de Dixon-Coles
-    falta_xg = df["xGH"].isna() & df["HST"].notna() & df["AST"].notna()
-    if falta_xg.any():
-        hs_resto = np.maximum(df["HS"].fillna(df["HST"] * 2.6) - df["HST"], 0.0)
-        as_resto = np.maximum(df["AS"].fillna(df["AST"] * 2.6) - df["AST"], 0.0)
-        hc_val = df["HC"].fillna(5.0)
-        ac_val = df["AC"].fillna(4.5)
-        raw_h = 0.28 * df["HST"] + 0.04 * hs_resto + 0.015 * hc_val
-        raw_a = 0.28 * df["AST"] + 0.04 * as_resto + 0.015 * ac_val
-        escala_h = float(df["FTHG"].mean() / max(raw_h.mean(), 1e-6))
-        escala_a = float(df["FTAG"].mean() / max(raw_a.mean(), 1e-6))
-        df.loc[falta_xg, "xGH"] = (raw_h[falta_xg] * escala_h).round(3)
-        df.loc[falta_xg, "xGA"] = (raw_a[falta_xg] * escala_a).round(3)
-
+    for c in ["HS", "AS", "HST", "AST", "HC", "AC", "HF", "AF", "HY", "AY", "HR", "AR", "HTHG", "HTAG"]:
+        df[c] = pd.to_numeric(df[c], errors="coerce")
     return df.reset_index(drop=True)
 
 
@@ -194,81 +146,5 @@ def total_partidos(con):
 def resumen_por_liga(con):
     return pd.read_sql_query(
         "SELECT competicion AS Liga, COUNT(*) AS Partidos, MIN(fecha) AS Desde, MAX(fecha) AS Hasta, "
-        "COUNT(xg_l) AS 'Con xG', COUNT(tiros_p_l) AS 'Con tiros a puerta', COUNT(faltas_l) AS 'Con faltas', "
-        "COUNT(amarillas_l) AS 'Con tarjetas', COUNT(cuota_l) AS 'Con cuotas' "
+        "COUNT(tiros_p_l) AS 'Con tiros a puerta', COUNT(faltas_l) AS 'Con faltas', COUNT(amarillas_l) AS 'Con tarjetas', COUNT(cuota_l) AS 'Con cuotas', COUNT(ht_l) AS 'Con 1er tiempo', COUNT(arbitro) AS 'Con árbitro', COUNT(ou_o) AS 'Con cuotas O/U' "
         "FROM partidos GROUP BY competicion ORDER BY competicion", con)
-
-
-# ======================= BITÁCORA / PICK TRACKER ==============================
-def registrar_apuesta(con, fecha, competicion, partido, seleccion, cuota, prob_modelo=None,
-                      stake_unidades=1.0, casa="Betano", estado="Pendiente"):
-    ahora = datetime.now().isoformat(timespec="seconds")
-    con.execute(
-        """INSERT INTO bitacora_apuestas
-           (fecha, competicion, partido, seleccion, casa, cuota, prob_modelo, stake_unidades, estado, creado)
-           VALUES (?,?,?,?,?,?,?,?,?,?)""",
-        (str(fecha), str(competicion or ""), str(partido), str(seleccion), str(casa or ""),
-         float(cuota), _py(prob_modelo), float(stake_unidades), str(estado), ahora),
-    )
-    con.commit()
-
-
-def listar_apuestas(con):
-    return pd.read_sql_query(
-        """SELECT id AS ID, fecha AS Fecha, competicion AS Competición, partido AS Partido,
-                  seleccion AS Selección, casa AS Casa, cuota AS Cuota,
-                  prob_modelo AS 'Prob. Modelo %', stake_unidades AS 'Stake (u)', estado AS Estado
-           FROM bitacora_apuestas ORDER BY id DESC""",
-        con,
-    )
-
-
-def actualizar_estado_apuesta(con, id_apuesta, nuevo_estado):
-    con.execute("UPDATE bitacora_apuestas SET estado=? WHERE id=?", (str(nuevo_estado), int(id_apuesta)))
-    con.commit()
-
-
-def eliminar_apuesta(con, id_apuesta):
-    con.execute("DELETE FROM bitacora_apuestas WHERE id=?", (int(id_apuesta),))
-    con.commit()
-
-
-def resumen_bitacora(con):
-    df = listar_apuestas(con)
-    if df.empty:
-        return {
-            "total": 0, "resueltas": 0, "ganadas": 0, "perdidas": 0, "nulas": 0,
-            "acierto_pct": 0.0, "unidades_apostadas": 0.0, "ganancia_neta_u": 0.0,
-            "roi_pct": 0.0, "curva": [0.0],
-        }
-    res = df[df["Estado"].isin(["Ganada", "Perdida", "Nula"])].iloc[::-1].copy()
-    if res.empty:
-        return {
-            "total": int(len(df)), "resueltas": 0, "ganadas": 0, "perdidas": 0, "nulas": 0,
-            "acierto_pct": 0.0, "unidades_apostadas": 0.0, "ganancia_neta_u": 0.0,
-            "roi_pct": 0.0, "curva": [0.0],
-        }
-    gan = int((res["Estado"] == "Ganada").sum())
-    per = int((res["Estado"] == "Perdida").sum())
-    nul = int((res["Estado"] == "Nula").sum())
-    pl = np.where(
-        res["Estado"] == "Ganada",
-        res["Stake (u)"] * (res["Cuota"] - 1.0),
-        np.where(res["Estado"] == "Perdida", -res["Stake (u)"], 0.0),
-    )
-    u_tot = float(res["Stake (u)"].sum())
-    neta = float(pl.sum())
-    roi = (neta / u_tot * 100.0) if u_tot > 0 else 0.0
-    curva = [0.0] + [round(float(x), 2) for x in np.cumsum(pl)]
-    return {
-        "total": int(len(df)),
-        "resueltas": int(len(res)),
-        "ganadas": gan,
-        "perdidas": per,
-        "nulas": nul,
-        "acierto_pct": round(gan / max(gan + per, 1) * 100.0, 1),
-        "unidades_apostadas": round(u_tot, 2),
-        "ganancia_neta_u": round(neta, 2),
-        "roi_pct": round(roi, 2),
-        "curva": curva,
-    }

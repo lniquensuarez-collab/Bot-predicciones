@@ -1,9 +1,8 @@
 # ==============================================================================
-# 📱 ULTIMATE AI V15 - Ligas de clubes (football-data.co.uk) + modo europeo
+# 📱 ULTIMATE AI V15.1 - Ligas de clubes (football-data.co.uk) + modo europeo
 # Mercados coherentes con el 1X2, primer tiempo, árbitro, calibración y valor vs cuotas
 # Ejecutar:  streamlit run app.py
 # ==============================================================================
-
 import math
 from datetime import date
 
@@ -18,8 +17,8 @@ from engine import models as md
 from engine.config import ELO_A_LOG, LIGAS
 from engine.elo_system import prob_cruzada
 
-st.set_page_config(page_title="Ultimate AI V15", page_icon="⚽", layout="centered")
-st.title("⚽ ULTIMATE AI V15")
+st.set_page_config(page_title="Ultimate AI V15.1", page_icon="⚽", layout="centered")
+st.title("⚽ ULTIMATE AI V15.1")
 st.caption("Dixon-Coles + Elo + clasificador · Solo ligas de clubes · Datos: football-data.co.uk")
 
 LIGAS_EU = [n for n, c in LIGAS.items() if c["europa"]]
@@ -55,6 +54,12 @@ def liga_lista(codigo, half_life):
     with db.sesion() as con:
         r = con.execute("SELECT COUNT(*), MAX(fecha) FROM partidos WHERE competicion=?", (codigo,)).fetchone()
     return preparar_liga(codigo, half_life, int(r[0]), str(r[1]))
+
+
+@st.cache_data(show_spinner=False)
+def k_teorico(c1, ha1, rho1, c2, ha2, rho2):
+    """Conversión Elo -> escala log que iguala el efecto de Dixon-Coles al de Elo para esta pareja de ligas."""
+    return md.elo_a_log_para([dict(c=c1, ha=ha1, rho=rho1), dict(c=c2, ha=ha2, rho=rho2)])
 
 
 def esperados(est_h, est_a, home, away, favor, contra, dh, ch, da, ca):
@@ -131,20 +136,34 @@ with tab1:
         l1, l2 = st.columns(2)
         lig_h = l1.selectbox("Liga del local", LIGAS_EU, index=0, key="lig_h")
         lig_a = l2.selectbox("Liga de la visita", LIGAS_EU, index=min(3, len(LIGAS_EU) - 1), key="lig_a")
-        with st.expander("⚖️ Fuerza relativa de las ligas (supuesto editable)"):
-            st.caption("Los archivos solo contienen partidos de cada liga contra sí misma, así que la diferencia de "
-                       "nivel entre ligas NO se puede estimar con los datos. Estos valores (puntos Elo, Premier = 0) "
-                       "son un supuesto inicial: ajústalos según tu criterio; los resultados dependen de ellos.")
-            fuerza = {n: st.slider(n, -400, 100, int(LIGAS[n]["fuerza"]), step=5, key=f"fz_{n}") for n in LIGAS_EU}
     else:
         lig_h = lig_a = liga_principal
-        fuerza = {}
 
     P_h = P_main if lig_h == liga_principal else liga_lista(LIGAS[lig_h]["codigo"], half_life)
     P_a = P_h if lig_a == lig_h else liga_lista(LIGAS[lig_a]["codigo"], half_life)
     if P_h is None or P_a is None:
         st.info("Una de las ligas no tiene datos suficientes (mínimo 200 partidos). Ve a **🗄️ Datos**.")
         st.stop()
+
+    fuerza, k_elo = {}, ELO_A_LOG
+    if cruzado:
+        with st.expander("⚖️ Fuerza relativa de las ligas (supuesto editable)"):
+            st.caption("Los archivos solo contienen partidos de cada liga contra sí misma, así que la diferencia de "
+                       "nivel entre ligas NO se puede estimar con los datos. Estos valores (puntos Elo, Premier = 0) "
+                       "son un supuesto inicial: ajústalos según tu criterio; los resultados dependen de ellos.")
+            fuerza = {n: st.slider(n, -400, 100, int(LIGAS[n]["fuerza"]), step=5, key=f"fz_{n}") for n in LIGAS_EU}
+            d1, d2 = P_h["dc"], P_a["dc"]
+            k_teo = k_teorico(d1["c"], d1["ha"], d1["rho"], d2["c"], d2["ha"], d2["rho"])
+            k_elo = st.slider("Conversión puntos Elo → goles (escala log)", 0.0005, 0.0040, float(round(k_teo, 4)),
+                              step=0.0001, format="%.4f", key=f"kelo_{lig_h}_{lig_a}",
+                              help="Con este valor, X puntos Elo de diferencia mueven la probabilidad en Dixon-Coles "
+                                   "lo mismo que en el Elo. Por defecto se calcula con el nivel de goles de las dos ligas.")
+            emp = [(n, md.estimar_elo_a_log(P["dc"], P["estado"].elo.ratings))
+                   for n, P in ((lig_h, P_h), (lig_a, P_a) if lig_a != lig_h else (None, None)) if P is not None]
+            txt = " · ".join(f"{LIGAS[n]['codigo']}: {e['k']:.4f} (r={e['r']:.2f}, n={e['n']})" for n, e in emp if e)
+            st.caption(f"Valor teórico para este cruce: {k_teo:.4f}."
+                       + (f" Contraste empírico dentro de cada liga (calidad Dixon-Coles frente a Elo): {txt}. "
+                          "Suele quedar algo por debajo porque ambas medidas tienen ruido." if txt else ""))
     cross = cruzado and lig_h != lig_a
 
     with db.sesion() as con:
@@ -196,7 +215,7 @@ with tab1:
 
         if cross:
             lam, mu, rho = md.tasas_cruzadas(P_h["dc"], P_a["dc"], home, away,
-                                             fz_h * ELO_A_LOG, fz_a * ELO_A_LOG, neutral)
+                                             fz_h * k_elo, fz_a * k_elo, neutral)
             p_elo = prob_cruzada(est_h.elo.rating(home) + fz_h, est_a.elo.rating(away) + fz_a, neutral)
         else:
             lam, mu = md.tasas_dc(P_h["dc"], home, away, neutral)
@@ -245,6 +264,11 @@ with tab1:
         lo, hi = np.percentile(s_1x2, 10, axis=0), np.percentile(s_1x2, 90, axis=0)
 
         st.subheader(f"{home} vs {away}")
+        for eq_, dcx in ((home, P_h["dc"]), (away, P_a["dc"])):
+            if eq_ in dcx.get("nuevos", ()):
+                st.caption(f"🆕 {eq_} no jugó la temporada anterior en esta liga: su ataque y su defensa se encogen hacia el "
+                           f"perfil medio de los ascendidos de la liga (ataque {dcx['att0']:+.2f}, defensa {dcx['dfn0']:+.2f}, "
+                           f"medido con {dcx['n_prior']} equipos-temporada), no hacia un equipo medio.")
         if basico:
             st.caption("Esta liga no incluye estadísticas de córners, tiros, faltas ni tarjetas en los datos: "
                        "se muestran solo la probabilidad de ganador y los mercados que salen de los goles.")
@@ -503,6 +527,20 @@ with tab3:
             st.line_chart(cal.set_index("Predicho")[["Observado", "Ideal"]])
             st.dataframe(cal[["Predicho", "Observado", "N"]].round(3), use_container_width=True)
 
+        st.markdown("#### Equipos ascendidos")
+        if st.button("🆕 Comparar con y sin prior de ascendidos (Dixon-Coles)", use_container_width=True):
+            barra = st.progress(0.0)
+            st.session_state["asc_tab"] = (clave[:1] + clave[3:],
+                                           bt.comparar_ascendidos(df, half_life, n_test, bloque, progreso=barra.progress))
+            barra.empty()
+        if "asc_tab" in st.session_state and st.session_state["asc_tab"][0] == clave[:1] + clave[3:]:
+            ta = st.session_state["asc_tab"][1].T
+            st.dataframe(ta.style.format({c: "{:.4f}" for c in ta.columns if "Log" in c or "RPS" in c}
+                                         | {c: "{:.0f}" for c in ta.columns if "Partidos" in c}, na_rep="-"),
+                         use_container_width=True)
+            st.caption("Lo relevante es la fila 'con ascendido': solo partidos donde juega un equipo que no estuvo en la "
+                       "liga la temporada anterior. Si no mejora (menor Log Loss y RPS), el prior no aporta en esta liga.")
+
         st.markdown("#### Elegir la vida media")
         if st.button("⏳ Comparar vidas medias (solo Dixon-Coles)", use_container_width=True):
             barra = st.progress(0.0)
@@ -536,8 +574,13 @@ respalda). Over/Under, BTTS, hándicap asiático, portería a cero y combinados 
 
 **Árbitro:** factor sobre tarjetas y faltas = media del árbitro frente a la de la liga, encogido con un peso fijo (heurístico).
 
+**Equipos ascendidos:** un equipo que no jugó la temporada anterior en la liga no se encoge hacia la media sino hacia el
+perfil medio de los ascendidos de esa liga, medido en temporadas completas anteriores (mínimo 6 equipos-temporada; si no
+hay, se trata como media). En el Elo, esos equipos parten del Elo medio de la liga más el desplazamiento equivalente.
+
 **Partido europeo entre ligas:** cada equipo conserva sus parámetros de su liga y se suma un ajuste por la fuerza
-relativa de la liga (puntos Elo). Ese ajuste es un **supuesto tuyo**, no un dato. Úsalo como escenario, no como pronóstico validado.
+relativa de la liga (puntos Elo). Ese ajuste es un **supuesto tuyo**, no un dato. La conversión de puntos Elo a goles
+se calibra para que Dixon-Coles y Elo muevan la probabilidad lo mismo. Úsalo como escenario, no como pronóstico validado.
 
 **Límites:** sin alineaciones, lesiones ni xG real, lo realista es acercarse a las cuotas de cierre, no batirlas. Brasil,
 Argentina, Japón, China y EE. UU. no traen córners, tiros, árbitro ni primer tiempo en estos archivos.
