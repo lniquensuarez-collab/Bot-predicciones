@@ -41,20 +41,32 @@ local razonable. Puede mostrar cero opciones. Los umbrales son heurísticos y el
 mercados aumenta el riesgo de seleccionar resultados debidos al azar. Los cruces entre ligas y
 los escenarios manuales quedan sin recomendaciones respaldadas.
 
-## Cuotas del resumen
+## Cuotas automáticas del resumen
 
-Abre **Cuotas disponibles para el resumen** antes de calcular el partido. Introduce la cuota
-decimal, la casa y la hora local en que la viste, y confirma que estaba disponible antes del
-partido. También puedes incluir las cuotas 1X2 del panel superior o importar la plantilla CSV.
-En el CSV, conserva el identificador exacto de mercado y completa `cuota`, `casa`,
-`capturada_en` con zona horaria y `disponible=si`. La fecha y los equipos deben coincidir.
+La aplicación consulta [PropLine](https://prop-line.com/docs) al pulsar **CALCULAR PARTIDO**.
+La aplicación lee primero PROPLINE_API_KEY y después .streamlit/secrets.toml. Este archivo local está excluido de Git.
 
-Por defecto se aceptan cuotas de 1.30 a 3.50 con antigüedad máxima de 30 minutos y EV prudente
-de al menos 3%. Estos límites son configurables. El EV prudente utiliza una reducción heurística
-por sensibilidad y calibración histórica. Puede no haber recomendaciones. La aplicación no
-consulta ni verifica automáticamente la disponibilidad en una casa. Comprueba el precio y las
-reglas del mercado directamente antes de utilizarlo. Las cuotas históricas del backtest no se
-consideran ofertas actuales.
+La fuente requiere una clave gratuita. El proveedor anuncia 1.000 peticiones diarias en su plan
+gratuito, sujeto a cambios. Crea la clave en [PropLine](https://prop-line.com/) y configúrala en
+`.streamlit/secrets.toml`, en **Cuotas automáticas y filtros** para la sesión, o mediante
+`PROPLINE_API_KEY` antes de iniciar Streamlit. No se requiere introducir cuotas ni subir archivos.
+
+Se consulta una vez por competición y se reutiliza la respuesta durante 120 segundos. El precio se
+convierte de formato americano a decimal. Se exige coincidencia de equipos, orden y fecha local,
+partido aún no iniciado, casa admitida y hora de actualización reciente. Por defecto se consultan varias casas deportivas conocidas. Puedes restringir las casas admitidas con
+sus identificadores. En la consulta verificada de Premier League no apareció Betano. La disponibilidad de una casa o mercado depende del país y de la cobertura del
+proveedor. El precio mostrado puede cambiar y no confirma que puedas apostar desde tu cuenta.
+
+Se admiten mercados compatibles de resultado, goles, ambos marcan, doble oportunidad, hándicap
+de medio gol, córners, tiros a puerta y faltas cuando existen datos suficientes. Los totales de
+tarjetas del proveedor no se equiparan automáticamente a amarillas, pues sus reglas pueden
+incluir rojas. Algunas competiciones, entre ellas Liga 1 Perú, pueden carecer de cobertura.
+Los cruces entre ligas y los escenarios manuales siguen sin recomendaciones respaldadas.
+
+Los filtros por defecto aceptan cuotas de 1.30 a 3.50 con antigüedad máxima de 30 minutos y
+EV prudente de al menos 3%. Son configurables y heurísticos. Puede no haber recomendaciones.
+La integración requiere una clave real para comprobar las cuotas en vivo. Los datos históricos
+del backtest no se consideran ofertas actuales.
 
 ```powershell
 python -m tests.test_engine

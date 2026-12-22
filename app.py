@@ -4,9 +4,8 @@
 # Ejecutar:  streamlit run app.py
 # ==============================================================================
 import importlib
-import hashlib
-import io
 import math
+import os
 from datetime import date, datetime
 
 import numpy as np
@@ -18,6 +17,7 @@ import engine.elo_system as _elo
 from engine import backtest as bt
 from engine import resumen_mercados as rm
 from engine import data_bot, db
+from engine import cuotas_automaticas as cuotas_auto
 from engine import features as ft
 from engine import models as md
 
@@ -78,6 +78,20 @@ def preparar_liga(codigo, half_life, _version="v15", corte=None):
     feats, est = ft.construir_features(df)
     dc, lr = md.entrenar_produccion(df, feats, half_life)
     return {"df": df, "feats": feats, "estado": est, "dc": dc, "lr": lr}
+
+
+def clave_propline_local():
+    if os.environ.get("PROPLINE_API_KEY"):
+        return os.environ["PROPLINE_API_KEY"]
+    try:
+        return str(st.secrets.get("PROPLINE_API_KEY", ""))
+    except (FileNotFoundError, KeyError, AttributeError):
+        return ""
+
+
+@st.cache_data(ttl=120, max_entries=32, show_spinner="Consultando cuotas prepartido...")
+def obtener_cuotas_automaticas(sport_key, api_key):
+    return cuotas_auto.consultar(sport_key, api_key)
 
 
 @st.cache_data(show_spinner="Evaluando mercados con historial anterior...", max_entries=24)
@@ -301,72 +315,66 @@ with tab1:
         def_a = s2.slider("Debilidad defensa visita %", -40, 40, 0)
         sigma = st.slider("Incertidumbre del modelo (σ)", 0.0, 0.30, 0.12, step=0.02)
 
-    with st.expander("💱 Comparar con cuotas y EV experimental"):
-        q1, q2, q3 = st.columns(3)
-        o_h = q1.number_input("Cuota 1", 0.0, 100.0, 0.0, step=0.05)
-        o_d = q2.number_input("Cuota X", 0.0, 100.0, 0.0, step=0.05)
-        o_a = q3.number_input("Cuota 2", 0.0, 100.0, 0.0, step=0.05)
+    # Las cuotas 1X2 se obtienen del proveedor junto con el resto de mercados.
+    o_h = o_d = o_a = 0.0
 
-    clave_partido = hashlib.sha256(f"{home}|{away}|{fecha.date()}".encode()).hexdigest()[:16]
-    catalogo = rm.catalogo_mercados()
-    cotizaciones = []
-    with st.expander("Cuotas disponibles para el resumen"):
-        st.caption("Introduce precios decimales que hayas visto para este partido y mercado. "
-                   "El resumen omite mercados sin precio confirmado.")
+    with st.expander("Cuotas automáticas y filtros"):
+        st.caption("Al calcular, se consultan las casas y mercados disponibles en PropLine. "
+                   "La clave se configura localmente mediante Streamlit o PROPLINE_API_KEY.")
+        api_key = st.text_input("Clave de PropLine", value=clave_propline_local(),
+                                type="password", key="propline_key") or ""
+        st.markdown("[Crear clave gratuita](https://prop-line.com/)")
+        casas = st.text_input("Casas admitidas (identificadores separados por coma)",
+                              value=cuotas_auto.CASAS_PREDETERMINADAS, key="casas_auto") or cuotas_auto.CASAS_PREDETERMINADAS
         cmin, cmax, cev = st.columns(3)
         cuota_min = cmin.number_input("Cuota mínima", 1.01, 20.0, 1.30, step=0.05)
         cuota_max = cmax.number_input("Cuota máxima", 1.01, 100.0, 3.50, step=0.25)
         ev_min = cev.number_input("EV prudente mínimo (%)", 0.0, 50.0, 3.0, step=0.5) / 100
         edad_max = st.number_input("Antigüedad máxima de cuota (minutos)", 1, 180, 30)
-        usar_1x2 = st.checkbox("Incluir cuotas 1X2 ingresadas arriba", value=False, key=f"usar_1x2_{clave_partido}")
-        cantidad = st.number_input("Otras cuotas manuales", 0, 8, 0, key=f"n_cuotas_{clave_partido}")
-        manuales = []
-        for i in range(int(cantidad)):
-            mcol, qcol = st.columns([3, 1])
-            mercado = mcol.selectbox("Mercado", catalogo, key=f"merc_{clave_partido}_{i}",
-                                    format_func=lambda k: rm.etiqueta_mercado(k, home, away))
-            precio = qcol.number_input("Cuota decimal", 0.0, 100.0, 0.0, step=0.01,
-                                      key=f"precio_{clave_partido}_{i}")
-            if precio > 1:
-                manuales.append((mercado, precio))
-        if usar_1x2:
-            manuales.extend((k, q) for k, q in zip(
-                ("Resultado|Local", "Resultado|Empate", "Resultado|Visita"), (o_h, o_d, o_a)
-            ) if q > 1)
-        if cantidad or usar_1x2:
-            ahora_ui = datetime.now().astimezone()
-            casa = st.text_input("Casa de apuestas", key=f"casa_{clave_partido}")
-            t1, t2 = st.columns(2)
-            dia_captura = t1.date_input("Fecha de captura", value=ahora_ui.date(), key=f"dia_cap_{clave_partido}")
-            hora_captura = t2.time_input("Hora local de captura", value=ahora_ui.time().replace(microsecond=0, tzinfo=None),
-                                        key=f"hora_cap_{clave_partido}")
-            confirmado = st.checkbox("Confirmo que estas cuotas estaban disponibles en esa casa y antes del partido",
-                                     value=False, key=f"conf_cuotas_{clave_partido}")
-            captura = datetime.combine(dia_captura, hora_captura, tzinfo=ahora_ui.tzinfo).isoformat()
-            for mercado, precio in manuales:
-                cotizaciones.append({"local": home, "visita": away, "fecha_partido": fecha.date().isoformat(),
-                                     "mercado": mercado, "cuota": precio, "casa": casa,
-                                     "capturada_en": captura, "disponible": confirmado})
-        plantilla = rm.plantilla_cotizaciones(home, away, fecha.date())
-        st.download_button("Descargar plantilla CSV de mercados", plantilla.to_csv(index=False).encode("utf-8"),
-                           file_name="cuotas_partido.csv", mime="text/csv")
-        archivo_cuotas = st.file_uploader("Importar CSV de cuotas disponibles", type=["csv"],
-                                         key=f"csv_cuotas_{clave_partido}")
-        if archivo_cuotas is not None:
-            try:
-                if len(archivo_cuotas.getvalue()) > 1_000_000:
-                    raise ValueError("El CSV supera 1 MB.")
-                tabla_cuotas = pd.read_csv(io.BytesIO(archivo_cuotas.getvalue()), dtype=str).fillna("")
-                cotizaciones.extend(r for r in tabla_cuotas.to_dict("records") if str(r.get("cuota", "")).strip())
-            except (ValueError, UnicodeError, pd.errors.ParserError) as exc:
-                st.warning(f"No se pudo leer el CSV: {exc}")
-        st.caption("En el CSV conserva el identificador de mercado y completa cuota, casa, disponible=si "
-                   "y capturada_en con zona horaria, por ejemplo 2026-12-22T18:30:00-05:00.")
+        sport_override = st.text_input("Identificador PropLine de competición (opcional)",
+                                       key="sport_override") or ""
+        st.caption("Usa el identificador opcional solo si corresponde exactamente a la competición. "
+                   "La cobertura depende del proveedor y de las casas elegidas.")
+
+    cotizaciones = []
 
     if st.button("🚀 CALCULAR PARTIDO", width="stretch"):
         if home == away and not cross:
             st.error("⚠️ Selecciona equipos distintos.")
             st.stop()
+        # Consultar únicamente precios prepartido de la competición seleccionada.
+        sport_key = (cuotas_auto.FIFA_KEYS.get(cfg_tf.get("slug")) if es_modo_fifa
+                     else cuotas_auto.SPORT_KEYS.get(LIGAS[lig_h]["codigo"]))
+        sport_key = sport_override.strip() or sport_key
+        aviso_proveedor = None
+        if cross:
+            aviso_proveedor = "Los cruces entre ligas requieren una competición específica y validación propia."
+        elif not sport_key:
+            aviso_proveedor = "No hay una competición PropLine asociada a este modo."
+        elif not api_key:
+            aviso_proveedor = "Configura la clave gratuita en «Cuotas automáticas y filtros»."
+        else:
+            eventos, aviso_proveedor = obtener_cuotas_automaticas(sport_key, api_key)
+            if not aviso_proveedor:
+                cotizaciones, aviso_proveedor = cuotas_auto.extraer_cuotas(
+                    eventos, home, away, fecha.date(), datetime.now().astimezone(), casas
+                )
+
+        # Para la referencia 1X2 se exige una misma casa con los tres precios.
+        ahora_cuotas = datetime.now().astimezone()
+        casas_1x2 = {}
+        for registro in cotizaciones:
+            casas_1x2.setdefault(registro["casa"], []).append(registro)
+        referencias = []
+        for registros in casas_1x2.values():
+            validas, _ = rm.validar_cotizaciones(registros, home, away, fecha.date(), ahora_cuotas, edad_max)
+            claves = ("Resultado|Local", "Resultado|Empate", "Resultado|Visita")
+            if all(k in validas for k in claves):
+                referencias.append((min(validas[k]["capturada_en"] for k in claves),
+                                    [validas[k]["cuota"] for k in claves]))
+        if referencias:
+            o_h, o_d, o_a = max(referencias, key=lambda x: x[0])[1]
+
         est_h, est_a = P_h["estado"], P_a["estado"]
         dh, da = P_h["df"], P_a["df"]
         fz_h, fz_a = fuerza.get(lig_h, 0), fuerza.get(lig_a, 0)
@@ -744,8 +752,8 @@ with tab1:
 
         # ---- Resumen de mercados individuales ----
         st.markdown("#### Resumen: Mercados individuales")
-        st.caption("Hasta tres opciones individuales con cuota aportada, historial fuera de muestra "
-                   "y valor esperado prudente. Las cuotas deben comprobarse en la casa antes de apostar.")
+        st.caption("Hasta tres opciones individuales con cuota del proveedor, historial fuera de muestra "
+                   "y valor esperado prudente. La disponibilidad local puede variar.")
         with st.expander("Cómo se eligen los mercados"):
             st.write("Se exige cuota confirmada y reciente, al menos 80 casos históricos y 20 comparables, "
                      "mejora Brier de 2% y EV prudente por encima del umbral. El EV prudente reduce la "
@@ -753,14 +761,18 @@ with tab1:
         cuotas_validas, avisos_cuotas = rm.validar_cotizaciones(
             cotizaciones, home, away, fecha.date(), datetime.now().astimezone(), edad_max
         )
+        if aviso_proveedor:
+            st.info(aviso_proveedor)
+        elif cuotas_validas:
+            st.caption(f"PropLine entregó {len(cotizaciones)} precios compatibles; "
+                       f"{len(cuotas_validas)} mercados superaron el filtro de antigüedad.")
         if avisos_cuotas:
             st.warning(f"Se descartaron {len(avisos_cuotas)} cuotas. Motivos: "
                        + "; ".join(sorted(set(avisos_cuotas))))
         if cuota_max < cuota_min:
             st.warning("La cuota máxima debe ser igual o superior a la mínima.")
         elif not cuotas_validas:
-            st.info("No hay cuotas disponibles confirmadas para este partido. "
-                    "Añádelas en «Cuotas disponibles para el resumen» o importa el CSV.")
+            st.info("No hay cuotas recientes identificadas para este partido. No se generan recomendaciones sin precio.")
         elif cross or escenario or contexto_manual or arbitro_sel != "Promedio de la liga (sin especificar)":
             st.info("Este escenario incluye ajustes o cruces sin validación histórica equivalente. "
                     "No se muestran recomendaciones respaldadas.")
@@ -806,7 +818,7 @@ with tab1:
                 } for p in elegidos]).set_index("Mercado"), width="stretch")
             else:
                 st.info("Ninguna cuota confirmada cumple todos los filtros de precio, valor y respaldo histórico. "
-                        "No hay recomendación para este partido con las cuotas ingresadas.")
+                        "No hay recomendación para este partido con los precios recibidos.")
             st.caption("El respaldo histórico es limitado y no garantiza aciertos ni rentabilidad. "
                        "Los mercados de conteos requieren estadísticas observadas suficientes.")
 
