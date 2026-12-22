@@ -41,6 +41,21 @@ local razonable. Puede mostrar cero opciones. Los umbrales son heurísticos y el
 mercados aumenta el riesgo de seleccionar resultados debidos al azar. Los cruces entre ligas y
 los escenarios manuales quedan sin recomendaciones respaldadas.
 
+## Cuotas del resumen
+
+Abre **Cuotas disponibles para el resumen** antes de calcular el partido. Introduce la cuota
+decimal, la casa y la hora local en que la viste, y confirma que estaba disponible antes del
+partido. También puedes incluir las cuotas 1X2 del panel superior o importar la plantilla CSV.
+En el CSV, conserva el identificador exacto de mercado y completa `cuota`, `casa`,
+`capturada_en` con zona horaria y `disponible=si`. La fecha y los equipos deben coincidir.
+
+Por defecto se aceptan cuotas de 1.30 a 3.50 con antigüedad máxima de 30 minutos y EV prudente
+de al menos 3%. Estos límites son configurables. El EV prudente utiliza una reducción heurística
+por sensibilidad y calibración histórica. Puede no haber recomendaciones. La aplicación no
+consulta ni verifica automáticamente la disponibilidad en una casa. Comprueba el precio y las
+reglas del mercado directamente antes de utilizarlo. Las cuotas históricas del backtest no se
+consideran ofertas actuales.
+
 ```powershell
 python -m tests.test_engine
 python -m tests.test_app_smoke

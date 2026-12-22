@@ -4,8 +4,10 @@
 # Ejecutar:  streamlit run app.py
 # ==============================================================================
 import importlib
+import hashlib
+import io
 import math
-from datetime import date
+from datetime import date, datetime
 
 import numpy as np
 import pandas as pd
@@ -304,6 +306,62 @@ with tab1:
         o_h = q1.number_input("Cuota 1", 0.0, 100.0, 0.0, step=0.05)
         o_d = q2.number_input("Cuota X", 0.0, 100.0, 0.0, step=0.05)
         o_a = q3.number_input("Cuota 2", 0.0, 100.0, 0.0, step=0.05)
+
+    clave_partido = hashlib.sha256(f"{home}|{away}|{fecha.date()}".encode()).hexdigest()[:16]
+    catalogo = rm.catalogo_mercados()
+    cotizaciones = []
+    with st.expander("Cuotas disponibles para el resumen"):
+        st.caption("Introduce precios decimales que hayas visto para este partido y mercado. "
+                   "El resumen omite mercados sin precio confirmado.")
+        cmin, cmax, cev = st.columns(3)
+        cuota_min = cmin.number_input("Cuota mínima", 1.01, 20.0, 1.30, step=0.05)
+        cuota_max = cmax.number_input("Cuota máxima", 1.01, 100.0, 3.50, step=0.25)
+        ev_min = cev.number_input("EV prudente mínimo (%)", 0.0, 50.0, 3.0, step=0.5) / 100
+        edad_max = st.number_input("Antigüedad máxima de cuota (minutos)", 1, 180, 30)
+        usar_1x2 = st.checkbox("Incluir cuotas 1X2 ingresadas arriba", value=False, key=f"usar_1x2_{clave_partido}")
+        cantidad = st.number_input("Otras cuotas manuales", 0, 8, 0, key=f"n_cuotas_{clave_partido}")
+        manuales = []
+        for i in range(int(cantidad)):
+            mcol, qcol = st.columns([3, 1])
+            mercado = mcol.selectbox("Mercado", catalogo, key=f"merc_{clave_partido}_{i}",
+                                    format_func=lambda k: rm.etiqueta_mercado(k, home, away))
+            precio = qcol.number_input("Cuota decimal", 0.0, 100.0, 0.0, step=0.01,
+                                      key=f"precio_{clave_partido}_{i}")
+            if precio > 1:
+                manuales.append((mercado, precio))
+        if usar_1x2:
+            manuales.extend((k, q) for k, q in zip(
+                ("Resultado|Local", "Resultado|Empate", "Resultado|Visita"), (o_h, o_d, o_a)
+            ) if q > 1)
+        if cantidad or usar_1x2:
+            ahora_ui = datetime.now().astimezone()
+            casa = st.text_input("Casa de apuestas", key=f"casa_{clave_partido}")
+            t1, t2 = st.columns(2)
+            dia_captura = t1.date_input("Fecha de captura", value=ahora_ui.date(), key=f"dia_cap_{clave_partido}")
+            hora_captura = t2.time_input("Hora local de captura", value=ahora_ui.time().replace(microsecond=0, tzinfo=None),
+                                        key=f"hora_cap_{clave_partido}")
+            confirmado = st.checkbox("Confirmo que estas cuotas estaban disponibles en esa casa y antes del partido",
+                                     value=False, key=f"conf_cuotas_{clave_partido}")
+            captura = datetime.combine(dia_captura, hora_captura, tzinfo=ahora_ui.tzinfo).isoformat()
+            for mercado, precio in manuales:
+                cotizaciones.append({"local": home, "visita": away, "fecha_partido": fecha.date().isoformat(),
+                                     "mercado": mercado, "cuota": precio, "casa": casa,
+                                     "capturada_en": captura, "disponible": confirmado})
+        plantilla = rm.plantilla_cotizaciones(home, away, fecha.date())
+        st.download_button("Descargar plantilla CSV de mercados", plantilla.to_csv(index=False).encode("utf-8"),
+                           file_name="cuotas_partido.csv", mime="text/csv")
+        archivo_cuotas = st.file_uploader("Importar CSV de cuotas disponibles", type=["csv"],
+                                         key=f"csv_cuotas_{clave_partido}")
+        if archivo_cuotas is not None:
+            try:
+                if len(archivo_cuotas.getvalue()) > 1_000_000:
+                    raise ValueError("El CSV supera 1 MB.")
+                tabla_cuotas = pd.read_csv(io.BytesIO(archivo_cuotas.getvalue()), dtype=str).fillna("")
+                cotizaciones.extend(r for r in tabla_cuotas.to_dict("records") if str(r.get("cuota", "")).strip())
+            except (ValueError, UnicodeError, pd.errors.ParserError) as exc:
+                st.warning(f"No se pudo leer el CSV: {exc}")
+        st.caption("En el CSV conserva el identificador de mercado y completa cuota, casa, disponible=si "
+                   "y capturada_en con zona horaria, por ejemplo 2026-12-22T18:30:00-05:00.")
 
     if st.button("🚀 CALCULAR PARTIDO", width="stretch"):
         if home == away and not cross:
@@ -686,44 +744,69 @@ with tab1:
 
         # ---- Resumen de mercados individuales ----
         st.markdown("#### Resumen: Mercados individuales")
-        st.caption("Hasta tres opciones individuales, sin combinarlas. Cada opción se evalúa por separado "
-                   "con historial fuera de muestra y sensibilidad del modelo.")
+        st.caption("Hasta tres opciones individuales con cuota aportada, historial fuera de muestra "
+                   "y valor esperado prudente. Las cuotas deben comprobarse en la casa antes de apostar.")
         with st.expander("Cómo se eligen los mercados"):
-            st.write("Se exige un mínimo de 80 casos históricos, 20 comparables a la probabilidad actual, "
-                     "mejora Brier de al menos 2% frente a la frecuencia base y cercanía entre frecuencia "
-                     "observada y estimada. Se omiten mercados casi idénticos y categorías repetidas. "
-                     "Los umbrales son criterios exploratorios. La prueba histórica puede contener azar.")
-        if cross or escenario or contexto_manual or arbitro_sel != "Promedio de la liga (sin especificar)":
+            st.write("Se exige cuota confirmada y reciente, al menos 80 casos históricos y 20 comparables, "
+                     "mejora Brier de 2% y EV prudente por encima del umbral. El EV prudente reduce la "
+                     "probabilidad según sensibilidad y calibración histórica. Los filtros son exploratorios.")
+        cuotas_validas, avisos_cuotas = rm.validar_cotizaciones(
+            cotizaciones, home, away, fecha.date(), datetime.now().astimezone(), edad_max
+        )
+        if avisos_cuotas:
+            st.warning(f"Se descartaron {len(avisos_cuotas)} cuotas. Motivos: "
+                       + "; ".join(sorted(set(avisos_cuotas))))
+        if cuota_max < cuota_min:
+            st.warning("La cuota máxima debe ser igual o superior a la mínima.")
+        elif not cuotas_validas:
+            st.info("No hay cuotas disponibles confirmadas para este partido. "
+                    "Añádelas en «Cuotas disponibles para el resumen» o importa el CSV.")
+        elif cross or escenario or contexto_manual or arbitro_sel != "Promedio de la liga (sin especificar)":
             st.info("Este escenario incluye ajustes o cruces sin validación histórica equivalente. "
                     "No se muestran recomendaciones respaldadas.")
         else:
             candidatos_res = rm.candidatos(M, s_matrices, est_h, dh, home, away, fecha, half_life, mult_tot)
             codigo_res = "FIFA" if es_modo_fifa else LIGAS[lig_h]["codigo"]
             evidencia = evaluar_resumen(codigo_res, half_life, w_dc, corte_pred.isoformat())
-            elegidos = rm.seleccionar(candidatos_res, evidencia, max_picks=3, M=M)
-
-            def nombre_mercado(clave):
-                familia, nombre = clave.split("|", 1)
-                nombre = (nombre.replace("Local", home).replace("Visita", away)
-                          .replace("local", home).replace("visita", away))
-                return f"{familia} · {nombre}"
+            elegidos = rm.seleccionar(candidatos_res, evidencia, max_picks=3, M=M,
+                                      cuotas=cuotas_validas, cuota_min=cuota_min,
+                                      cuota_max=cuota_max, ev_min=ev_min)
+            with st.expander("Auditar cuotas y descartes"):
+                diagnosticos = []
+                for clave, precio in cuotas_validas.items():
+                    d = rm.evaluar_cotizada(clave, candidatos_res.get(clave), evidencia.get(clave), precio,
+                                            cuota_min=cuota_min, cuota_max=cuota_max, ev_min=ev_min)
+                    diagnosticos.append({
+                        "Mercado": rm.etiqueta_mercado(clave, home, away), "Casa": precio["casa"],
+                        "Cuota": precio["cuota"], "Capturada": precio["capturada_en"],
+                        "Prob. modelo %": round(d["Probabilidad"] * 100, 1) if "Probabilidad" in d else None,
+                        "Prob. implícita %": round(100 / precio["cuota"], 1),
+                        "EV prudente %": round(d["EV prudente"] * 100, 1) if "EV prudente" in d else None,
+                        "Evaluación": d["Motivo"],
+                    })
+                st.dataframe(pd.DataFrame(diagnosticos), width="stretch", hide_index=True)
 
             if elegidos:
                 for col, pick in zip(st.columns(len(elegidos)), elegidos):
-                    col.metric(nombre_mercado(pick["clave"]), f"{pick['Probabilidad'] * 100:.1f}%")
-                    col.caption(f"Frecuencia histórica comparable: {pick['Frecuencia observada'] * 100:.0f}% "
+                    col.metric(rm.etiqueta_mercado(pick["clave"], home, away), f"Cuota {pick['Cuota']:.2f}")
+                    col.caption(f"{pick['Casa']} · EV prudente {pick['EV prudente'] * 100:+.1f}% "
                                 f"· n={pick['N comparable']}")
                 st.dataframe(pd.DataFrame([{
-                    "Mercado": nombre_mercado(p["clave"]),
+                    "Mercado": rm.etiqueta_mercado(p["clave"], home, away),
+                    "Casa": p["Casa"], "Cuota ofrecida": p["Cuota"], "Capturada": p["Capturada"],
                     "Probabilidad estimada %": round(p["Probabilidad"] * 100, 1),
+                    "Probabilidad implícita %": round(p["Prob. implícita"] * 100, 1),
+                    "Probabilidad prudente %": round(p["Prob. prudente"] * 100, 1),
+                    "EV estimado %": round(p["EV modelo"] * 100, 1),
+                    "EV prudente %": round(p["EV prudente"] * 100, 1),
                     "Sensibilidad P10–P90": f"{p['P10'] * 100:.0f}–{p['P90'] * 100:.0f}%",
                     "Frecuencia histórica comparable %": round(p["Frecuencia observada"] * 100, 1),
                     "Casos comparables": p["N comparable"], "Casos evaluados": p["N histórico"],
                     "Mejora Brier vs frecuencia base %": round(p["Habilidad Brier"] * 100, 1),
                 } for p in elegidos]).set_index("Mercado"), width="stretch")
             else:
-                st.info("Ningún mercado cumple hoy los criterios de respaldo histórico. "
-                        "La cantidad de opciones puede ser cero.")
+                st.info("Ninguna cuota confirmada cumple todos los filtros de precio, valor y respaldo histórico. "
+                        "No hay recomendación para este partido con las cuotas ingresadas.")
             st.caption("El respaldo histórico es limitado y no garantiza aciertos ni rentabilidad. "
                        "Los mercados de conteos requieren estadísticas observadas suficientes.")
 

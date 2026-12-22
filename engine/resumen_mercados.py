@@ -1,5 +1,6 @@
 """Resumen individual con evidencia temporal por mercado."""
 import math
+from datetime import date
 
 import numpy as np
 import pandas as pd
@@ -7,6 +8,67 @@ from scipy.stats import nbinom
 
 from . import models as md
 from .features import Estado, FEATS, construir_features, esperado_conteo_cruzado
+
+
+def catalogo_mercados():
+    claves = list(_eventos(*np.indices((2, 2))))
+    for familia, lineas in (
+        ("Córners", (8.5, 9.5, 10.5, 11.5)), ("Tiros a puerta", (6.5, 7.5, 8.5, 9.5)),
+        ("Amarillas", (2.5, 3.5, 4.5, 5.5)), ("Faltas", (20.5, 22.5, 24.5, 26.5)),
+    ):
+        claves.extend(f"{familia}|{lado} {linea}" for linea in lineas for lado in ("Más de", "Menos de"))
+    return claves
+
+
+def etiqueta_mercado(clave, home, away):
+    familia, nombre = clave.split("|", 1)
+    nombre = (nombre.replace("Local", home).replace("Visita", away)
+              .replace("local", home).replace("visita", away))
+    return f"{familia} · {nombre}"
+
+
+def plantilla_cotizaciones(local, visita, fecha_partido):
+    return pd.DataFrame([{
+        "local": local, "visita": visita, "fecha_partido": fecha_partido.isoformat(),
+        "mercado": k, "cuota": "", "casa": "", "capturada_en": "", "disponible": "",
+    } for k in catalogo_mercados()])
+
+
+def validar_cotizaciones(registros, local, visita, fecha_partido, ahora, max_edad_min=30):
+    """Acepta solo precios decimales declarados disponibles para este partido."""
+    validas, avisos = {}, []
+    catalogo = set(catalogo_mercados())
+    for r in registros:
+        try:
+            clave = str(r["mercado"]).strip()
+            if clave not in catalogo:
+                raise ValueError("mercado desconocido")
+            if (str(r["local"]).strip().casefold() != str(local).strip().casefold()
+                    or str(r["visita"]).strip().casefold() != str(visita).strip().casefold()
+                    or date.fromisoformat(str(r["fecha_partido"])[:10]) != fecha_partido):
+                raise ValueError("partido distinto")
+            if str(r.get("disponible", "")).strip().lower() not in ("true", "1", "sí", "si"):
+                raise ValueError("disponibilidad sin confirmar")
+            casa = str(r["casa"]).strip()
+            if not casa or casa.lower() == "nan":
+                raise ValueError("falta la casa")
+            cuota = float(r["cuota"])
+            if not math.isfinite(cuota) or cuota <= 1:
+                raise ValueError("cuota decimal inválida")
+            capturada = pd.Timestamp(r["capturada_en"])
+            if pd.isna(capturada) or capturada.tzinfo is None or ahora.tzinfo is None:
+                raise ValueError("la hora necesita zona horaria")
+            edad = (pd.Timestamp(ahora) - capturada).total_seconds() / 60
+            if edad < 0 or edad > max_edad_min:
+                raise ValueError("cuota vencida o con hora futura")
+            if fecha_partido < ahora.date():
+                raise ValueError("partido pasado")
+            dato = {"cuota": cuota, "casa": casa, "capturada_en": capturada.isoformat()}
+            if clave not in validas or cuota > validas[clave]["cuota"]:
+                validas[clave] = dato
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            avisos.append(str(exc))
+    return validas, avisos
 
 
 def _eventos(i, j):
@@ -135,43 +197,60 @@ def evidencia_temporal(df, half_life, w_dc, n_test=180):
     return {k: np.asarray(v, float) for k, v in registros.items()}
 
 
-def seleccionar(candidatos_actuales, evidencia, max_picks=3, minimo=80, M=None):
-    """Admite cero opciones. La evidencia es histórica por mercado y liga."""
+def evaluar_cotizada(clave, c, datos, precio, minimo=80, cuota_min=1.30, cuota_max=3.50, ev_min=0.03):
+    """Devuelve el diagnóstico de una cuota validada y el motivo de descarte."""
+    if c is None:
+        return {"Motivo": "Sin datos para estimar este mercado"}
+    prob, cuota = float(c["prob"]), float(precio["cuota"])
+    fila = {"clave": clave, "Categoría": clave.split("|")[0], "Probabilidad": prob,
+            "Cuota": cuota, "Casa": precio["casa"], "Capturada": precio["capturada_en"],
+            "Prob. implícita": 1 / cuota, "EV modelo": prob * cuota - 1}
+    if not cuota_min <= cuota <= cuota_max:
+        return {**fila, "Motivo": "Cuota fuera del rango elegido"}
+    if datos is None or len(datos) < minimo:
+        return {**fila, "Motivo": "Historial insuficiente"}
+    p, y = datos[:, 0], datos[:, 1]
+    brier = float(np.mean((p - y) ** 2))
+    base = float(np.mean((y - y.mean()) ** 2))
+    skill = 1 - brier / base if base > 0 else -1.0
+    muestras = np.asarray(c["muestras"], float)
+    if not np.isfinite(muestras).all() or not np.isfinite(prob):
+        return {**fila, "Motivo": "Estimación inválida"}
+    p10, p90 = np.percentile(muestras, [10, 90])
+    cerca = np.abs(p - prob) <= 0.12
+    n = int(cerca.sum())
+    if n < 20 or prob < 0.45 or p10 < 0.45 or skill < 0.02:
+        return {**fila, "Motivo": "Respaldo histórico o sensibilidad insuficiente"}
+    observado, esperado = float(y[cerca].mean()), float(p[cerca].mean())
+    z = 1.96
+    inferior = (observado + z*z/(2*n) - z*math.sqrt(observado*(1-observado)/n + z*z/(4*n*n))) / (1 + z*z/n)
+    if abs(observado - esperado) > 0.12 or inferior < 0.50:
+        return {**fila, "Motivo": "Calibración comparable insuficiente"}
+    # Reducción heurística por sensibilidad y calibración histórica.
+    p_prudente = max(0.0, min(prob, float(p10), prob + inferior - esperado))
+    ev_prudente = p_prudente * cuota - 1
+    fila.update({"P10": float(p10), "P90": float(p90), "N histórico": len(y),
+                 "N comparable": n, "Frecuencia observada": observado, "Brier": brier,
+                 "Habilidad Brier": skill, "Error calibración": abs(observado - esperado),
+                 "Prob. prudente": p_prudente, "EV prudente": ev_prudente})
+    if prob - 1 / cuota > 0.20:
+        return {**fila, "Motivo": "Diferencia con la cuota demasiado grande"}
+    if ev_prudente < ev_min:
+        return {**fila, "Motivo": "EV prudente insuficiente"}
+    return {**fila, "Motivo": "Cumple filtros", "_score": ev_prudente}
+
+
+def seleccionar(candidatos_actuales, evidencia, max_picks=3, minimo=80, M=None,
+                cuotas=None, cuota_min=1.30, cuota_max=3.50, ev_min=0.03):
+    """Evalúa solo mercados con cotización validada y valor esperado conservador."""
     if max_picks <= 0:
         return []
     elegibles = []
-    for clave, c in candidatos_actuales.items():
-        datos = evidencia.get(clave)
-        if datos is None or len(datos) < minimo:
-            continue
-        p, y = datos[:, 0], datos[:, 1]
-        brier = float(np.mean((p - y) ** 2))
-        base = float(np.mean((y - y.mean()) ** 2))
-        skill = 1 - brier / base if base > 0 else -1.0
-        prob = float(c["prob"])
-        muestras = np.asarray(c["muestras"], float)
-        if not np.isfinite(muestras).all() or not np.isfinite(prob):
-            continue
-        p10, p90 = np.percentile(muestras, [10, 90])
-        cerca = np.abs(p - prob) <= 0.12
-        n = int(cerca.sum())
-        if n < 20 or prob < 0.60 or p10 < 0.55 or skill < 0.02:
-            continue
-        observado = float(y[cerca].mean())
-        esperado = float(p[cerca].mean())
-        # Límite inferior de Wilson al 95% para la frecuencia observada local.
-        z = 1.96
-        inferior = (observado + z*z/(2*n) - z*math.sqrt(observado*(1-observado)/n + z*z/(4*n*n))) / (1 + z*z/n)
-        if abs(observado - esperado) > 0.12 or inferior < 0.50:
-            continue
-        elegibles.append({
-            "clave": clave, "Categoría": clave.split("|")[0], "Probabilidad": prob,
-            "P10": float(p10), "P90": float(p90), "N histórico": len(y),
-            "N comparable": n, "Frecuencia observada": observado, "Brier": brier,
-            "Habilidad Brier": skill, "Error calibración": abs(observado - esperado),
-            "_score": (0.45 * inferior + 0.25 * float(p10)
-                       + 0.20 * (1 - abs(observado - esperado)) + 0.10 * min(skill, 1)),
-        })
+    for clave, precio in (cuotas or {}).items():
+        fila = evaluar_cotizada(clave, candidatos_actuales.get(clave), evidencia.get(clave), precio,
+                                minimo, cuota_min, cuota_max, ev_min)
+        if fila["Motivo"] == "Cumple filtros":
+            elegibles.append(fila)
     elegibles.sort(key=lambda x: x["_score"], reverse=True)
     elegidos, familias = [], set()
     mascaras = _eventos(*np.indices(M.shape)) if M is not None else {}
