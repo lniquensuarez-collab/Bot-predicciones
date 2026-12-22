@@ -32,6 +32,15 @@ Los datos de selecciones proceden de [international_results](https://github.com/
 
 ## Validación
 
+El resumen de mercados individuales compara resultados, goles, ambos marcan, equipos que anotan,
+hándicaps de medio gol y conteos disponibles de córners, tiros, amarillas y faltas. No construye
+combinadas en ese apartado. Reserva aproximadamente los últimos 180 partidos de cada competición
+para evaluar modelos entrenados con el tramo anterior. Exige al menos 80 observaciones por
+mercado, 20 con probabilidades próximas, mejora Brier frente a la frecuencia base y calibración
+local razonable. Puede mostrar cero opciones. Los umbrales son heurísticos y el análisis de muchos
+mercados aumenta el riesgo de seleccionar resultados debidos al azar. Los cruces entre ligas y
+los escenarios manuales quedan sin recomendaciones respaldadas.
+
 ```powershell
 python -m tests.test_engine
 python -m tests.test_app_smoke

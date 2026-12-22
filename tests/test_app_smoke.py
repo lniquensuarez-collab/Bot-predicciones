@@ -15,7 +15,7 @@ RAIZ = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(RAIZ))
 TMP = tempfile.TemporaryDirectory()
 
-from engine import db  # noqa: E402
+from engine import db, resumen_mercados as rm  # noqa: E402
 from tests.test_engine import sinteticos  # noqa: E402
 
 
@@ -90,7 +90,8 @@ def correr(override):
         setattr(mod, k, getattr(st, k))
     sys.modules["streamlit"] = mod
     try:
-        with patch.object(db, "DB_PATH", Path(TMP.name) / "smoke.db"):
+        with patch.object(db, "DB_PATH", Path(TMP.name) / "smoke.db"), \
+                patch.object(rm, "evidencia_temporal", return_value={}):
             runpy.run_path(str(RAIZ / "app.py"), run_name="__main__")
     except Parar:
         pass
@@ -129,7 +130,7 @@ def test_modo_completo():
     _, t = correr({"🏆 Liga (ranking y backtest)": PREMIER})
     for esperado in ["Goles", "Comparación de modelos", "Marcadores más probables", "Córners y", "Faltas y tarjetas por equipo",
                      "Faltas", "Amarillas", "Rojas", "P(≥1 roja)", "Over 22.5", "Over 3.5",
-                     "Opciones con mayor probabilidad estimada", "DNB (AH 0.0)", "Over 2 goles (asiático)"]:
+                     "Mercados individuales", "DNB (AH 0.0)", "Over 2 goles (asiático)"]:
         assert esperado in t, f"falta en modo completo: {esperado}"
 
 

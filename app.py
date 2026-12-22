@@ -14,6 +14,7 @@ import streamlit as st
 import engine. config as _cfg
 import engine.elo_system as _elo
 from engine import backtest as bt
+from engine import resumen_mercados as rm
 from engine import data_bot, db
 from engine import features as ft
 from engine import models as md
@@ -75,6 +76,15 @@ def preparar_liga(codigo, half_life, _version="v15", corte=None):
     feats, est = ft.construir_features(df)
     dc, lr = md.entrenar_produccion(df, feats, half_life)
     return {"df": df, "feats": feats, "estado": est, "dc": dc, "lr": lr}
+
+
+@st.cache_data(show_spinner="Evaluando mercados con historial anterior...", max_entries=24)
+def evaluar_resumen(codigo, half_life, w_dc, corte):
+    df = db.cargar_partidos(codigo)
+    if df.empty:
+        return {}
+    df = df.loc[df.Date < pd.Timestamp(corte)].reset_index(drop=True)
+    return rm.evidencia_temporal(df, half_life, w_dc)
 
 
 def esperados(est_h, est_a, home, away, favor, contra, dh, ch, da, ca):
@@ -357,7 +367,7 @@ with tab1:
         drift_mu  = -0.5 * sigma_mu**2
 
         rng = np.random.default_rng(0)
-        s_1x2, s_o25, s_mk, mult_tot = [], [], [], []
+        s_1x2, s_o25, s_mk, s_matrices, mult_tot = [], [], [], [], []
         p_sec = p_elo if (cross or neutral) else p_lr
         for _ in range(500):
             m_l = math.exp(rng.normal(drift_lam, sigma_lam))
@@ -371,8 +381,9 @@ with tab1:
                 s_1x2.append(p_dc_s)
             else:
                 s_1x2.append(w_dc * p_dc_s + (1.0 - w_dc) * p_sec)
-            mk_s = md.mercados_goles(Ms)
-            mk_s = md.mercados_goles(md.reconciliar_matriz(Ms, s_1x2[-1]))
+            matriz_s = md.reconciliar_matriz(Ms, s_1x2[-1])
+            s_matrices.append(matriz_s)
+            mk_s = md.mercados_goles(matriz_s)
             s_mk.append(mk_s)
             s_o25.append(mk_s["Over 2.5"])
 
@@ -673,31 +684,48 @@ with tab1:
                     st.write(f"**{nombre}**")
                     st.dataframe(tabla.style.format("{:.1f}%", na_rep="-"), width="stretch")
 
-        # ---- Resumen: Selecciones de mayor probabilidad y bajo riesgo (Top 2-3) ----
-        top_riesgo = md.selecciones_bajo_riesgo(home, away, p_fin, s_1x2, mk, s_mk,
-                                                secundarios=sec_cands, basico=basico, max_picks=3,
-                                                penalizacion_consenso=consenso["penalizacion"])
-        if top_riesgo:
-            st.markdown("#### 🛡️ Resumen: Opciones con mayor probabilidad estimada")
-            st.caption("Seleccionadas combinando alta probabilidad esperada, sensibilidad Monte Carlo (P10), "
-                       "consenso entre modelos y diversificación entre categorías.")
-            for col, pick in zip(st.columns(len(top_riesgo)), top_riesgo):
-                col.metric(pick["Selección"], f"{pick['Probabilidad'] * 100:.1f}%")
-                col.caption(f"{pick['Riesgo']} · Sensibilidad P10–P90: {pick['P10'] * 100:.0f}–{pick['P90'] * 100:.0f}% "
-                            f"· Cuota mín.: {pick['Cuota justa']:.2f}")
-            df_riesgo = pd.DataFrame([
-                {
-                    "Selección": p["Selección"],
-                    "Categoría": p["Categoría"],
-                    "Probabilidad %": round(p["Probabilidad"] * 100, 1),
-                    "Rango MC (10–90%)": f"{p['P10'] * 100:.0f}% – {p['P90'] * 100:.0f}%",
-                    "Cuota mín. justa": p["Cuota justa"],
-                    "Cuota con valor (EV≥2%)": round(1.02 / max(p["Probabilidad"], 1e-6), 2),
-                    "Nivel de riesgo": p["Riesgo"],
-                }
-                for p in top_riesgo
-            ]).set_index("Selección")
-            st.dataframe(df_riesgo, width="stretch")
+        # ---- Resumen de mercados individuales ----
+        st.markdown("#### Resumen: Mercados individuales")
+        st.caption("Hasta tres opciones individuales, sin combinarlas. Cada opción se evalúa por separado "
+                   "con historial fuera de muestra y sensibilidad del modelo.")
+        with st.expander("Cómo se eligen los mercados"):
+            st.write("Se exige un mínimo de 80 casos históricos, 20 comparables a la probabilidad actual, "
+                     "mejora Brier de al menos 2% frente a la frecuencia base y cercanía entre frecuencia "
+                     "observada y estimada. Se omiten mercados casi idénticos y categorías repetidas. "
+                     "Los umbrales son criterios exploratorios. La prueba histórica puede contener azar.")
+        if cross or escenario or contexto_manual or arbitro_sel != "Promedio de la liga (sin especificar)":
+            st.info("Este escenario incluye ajustes o cruces sin validación histórica equivalente. "
+                    "No se muestran recomendaciones respaldadas.")
+        else:
+            candidatos_res = rm.candidatos(M, s_matrices, est_h, dh, home, away, fecha, half_life, mult_tot)
+            codigo_res = "FIFA" if es_modo_fifa else LIGAS[lig_h]["codigo"]
+            evidencia = evaluar_resumen(codigo_res, half_life, w_dc, corte_pred.isoformat())
+            elegidos = rm.seleccionar(candidatos_res, evidencia, max_picks=3, M=M)
+
+            def nombre_mercado(clave):
+                familia, nombre = clave.split("|", 1)
+                nombre = (nombre.replace("Local", home).replace("Visita", away)
+                          .replace("local", home).replace("visita", away))
+                return f"{familia} · {nombre}"
+
+            if elegidos:
+                for col, pick in zip(st.columns(len(elegidos)), elegidos):
+                    col.metric(nombre_mercado(pick["clave"]), f"{pick['Probabilidad'] * 100:.1f}%")
+                    col.caption(f"Frecuencia histórica comparable: {pick['Frecuencia observada'] * 100:.0f}% "
+                                f"· n={pick['N comparable']}")
+                st.dataframe(pd.DataFrame([{
+                    "Mercado": nombre_mercado(p["clave"]),
+                    "Probabilidad estimada %": round(p["Probabilidad"] * 100, 1),
+                    "Sensibilidad P10–P90": f"{p['P10'] * 100:.0f}–{p['P90'] * 100:.0f}%",
+                    "Frecuencia histórica comparable %": round(p["Frecuencia observada"] * 100, 1),
+                    "Casos comparables": p["N comparable"], "Casos evaluados": p["N histórico"],
+                    "Mejora Brier vs frecuencia base %": round(p["Habilidad Brier"] * 100, 1),
+                } for p in elegidos]).set_index("Mercado"), width="stretch")
+            else:
+                st.info("Ningún mercado cumple hoy los criterios de respaldo histórico. "
+                        "La cantidad de opciones puede ser cero.")
+            st.caption("El respaldo histórico es limitado y no garantiza aciertos ni rentabilidad. "
+                       "Los mercados de conteos requieren estadísticas observadas suficientes.")
 
 # --------------------------------- RANKING ------------------------------------
 with tab2:

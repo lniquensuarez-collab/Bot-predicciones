@@ -1,0 +1,198 @@
+"""Resumen individual con evidencia temporal por mercado."""
+import math
+
+import numpy as np
+import pandas as pd
+from scipy.stats import nbinom
+
+from . import models as md
+from .features import Estado, FEATS, construir_features, esperado_conteo_cruzado
+
+
+def _eventos(i, j):
+    """Máscaras de mercados binarios, expresadas en roles local/visita."""
+    eventos = {
+        "Resultado|Local": i > j, "Resultado|Empate": i == j, "Resultado|Visita": i < j,
+        "Doble oportunidad|1X": i >= j, "Doble oportunidad|X2": i <= j,
+        "Doble oportunidad|12": i != j,
+        "Ambos marcan|Sí": (i > 0) & (j > 0), "Ambos marcan|No": (i == 0) | (j == 0),
+        "Equipo|Solo anota local": (i > 0) & (j == 0),
+        "Equipo|Solo anota visita": (j > 0) & (i == 0),
+        "Equipo|Local anota": i > 0, "Equipo|Visita anota": j > 0,
+        "Equipo|Local no anota": i == 0, "Equipo|Visita no anota": j == 0,
+    }
+    for linea in (1.5, 2.5, 3.5, 4.5):
+        eventos[f"Goles|Más de {linea}"] = i + j > linea
+        eventos[f"Goles|Menos de {linea}"] = i + j < linea
+    # Líneas de medio gol, sin devoluciones ni liquidaciones parciales.
+    for lado, diff in (("Local", i - j), ("Visita", j - i)):
+        for linea in (-1.5, 0.5, 1.5):
+            eventos[f"Hándicap|{lado} {linea:+g}"] = diff + linea > 0
+    return eventos
+
+
+def probabilidades_marcador(M):
+    i, j = np.indices(M.shape)
+    return {k: float(M[v].sum()) for k, v in _eventos(i, j).items()}
+
+
+def conteos(estado, historial, home, away, fecha, half_life):
+    """Mismo estimador de conteos para el resumen actual y su prueba histórica."""
+    salida = {}
+    for familia, favor, contra, ch, ca, lineas in (
+        ("Córners", "C", "CA", "HC", "AC", (8.5, 9.5, 10.5, 11.5)),
+        ("Tiros a puerta", "ST", "STA", "HST", "AST", (6.5, 7.5, 8.5, 9.5)),
+        ("Amarillas", "Y", "YA", "HY", "AY", (2.5, 3.5, 4.5, 5.5)),
+        ("Faltas", "F", "FA", "HF", "AF", (20.5, 22.5, 24.5, 26.5)),
+    ):
+        if ch not in historial or ca not in historial:
+            continue
+        validos = historial[[ch, ca, "Date", "HomeTeam", "AwayTeam"]].dropna()
+        if len(validos) < 50:
+            continue
+        # Exigir observaciones reales suficientes de ambos equipos.
+        def n_equipo(eq):
+            return int(((validos.HomeTeam == eq) | (validos.AwayTeam == eq)).sum())
+        if min(n_equipo(home), n_equipo(away)) < 5:
+            continue
+        eh, ea = esperado_conteo_cruzado(estado, estado, home, away, favor, contra)
+        if not np.isfinite(eh + ea) or eh + ea <= 0:
+            continue
+        mask = (validos.HomeTeam.isin([home, away]) | validos.AwayTeam.isin([home, away]))
+        sub = validos.loc[mask] if mask.sum() >= 15 else validos
+        dias = (pd.Timestamp(fecha) - sub.Date).dt.days.to_numpy(float).clip(min=0)
+        pesos = np.exp(-np.log(2) * dias / half_life)
+        if pesos.sum() <= 0:
+            continue
+        r = md.dispersion_nb((sub[ch] + sub[ca]).reset_index(drop=True), weights=pesos)
+        for linea in lineas:
+            p = md.prob_over_nb(eh + ea, r, [linea])[linea]
+            for lado, prob in (("Más de", p), ("Menos de", 1 - p)):
+                salida[f"{familia}|{lado} {linea}"] = {
+                    "prob": float(prob), "media": float(eh + ea), "r": float(r),
+                    "linea": linea, "mas": lado == "Más de",
+                }
+    return salida
+
+
+def candidatos(M, s_matrices, estado, historial, home, away, fecha, half_life, sigma_mult):
+    """Devuelve estimaciones individuales y sensibilidad de cada mercado."""
+    p = probabilidades_marcador(M)
+    simuladas = [probabilidades_marcador(m) for m in s_matrices]
+    out = {k: {"prob": v, "muestras": [s[k] for s in simuladas]} for k, v in p.items()}
+    for k, c in conteos(estado, historial, home, away, fecha, half_life).items():
+        medias = c["media"] * np.asarray(sigma_mult, float)
+        ps = nbinom.sf(math.floor(c["linea"]), c["r"], c["r"] / (c["r"] + medias))
+        ps = ps.tolist()
+        out[k] = {"prob": c["prob"], "muestras": ps if c["mas"] else [1 - x for x in ps]}
+    return out
+
+
+def evidencia_temporal(df, half_life, w_dc, n_test=180):
+    """Reserva el último tramo completo para evaluar modelos ajustados en el pasado."""
+    df = df.sort_values("Date", kind="stable").reset_index(drop=True)
+    if len(df) < 350:
+        return {}
+    fecha_corte = df.Date.iloc[max(0, len(df) - n_test)].normalize()
+    corte = int(df.Date.searchsorted(fecha_corte))
+    if corte < 200 or len(df) - corte < 80:
+        return {}
+    train = df.iloc[:corte].reset_index(drop=True)
+    feats, _ = construir_features(df)
+    dc, lr = md.entrenar_produccion(train, feats.iloc[:corte].reset_index(drop=True), half_life)
+    estado = Estado()
+    registros = {}
+    for fecha, grupo in df.groupby(df.Date.dt.normalize(), sort=False):
+        for idx, r in grupo.iterrows():
+            if idx < corte:
+                continue
+            h, a = r.HomeTeam, r.AwayTeam
+            neutral = bool(r.get("neutral", 0) == 1)
+            lam, mu = md.tasas_dc(dc, h, a, neutral=neutral)
+            M = md.matriz(lam, mu, dc["rho"])
+            if neutral:
+                otro = estado.elo.prob_1x2(h, a, True, tasa_empate=float((train.FTR == "D").mean()))
+            else:
+                otro = md.predecir_lr(lr, feats.loc[[idx], FEATS])[0]
+            M = md.reconciliar_matriz(M, w_dc * md.probs_1x2(M) + (1 - w_dc) * otro)
+            probs = probabilidades_marcador(M)
+            gl, gv = int(r.FTHG), int(r.FTAG)
+            aciertos = _eventos(np.array(gl), np.array(gv))
+            for k, p in probs.items():
+                registros.setdefault(k, []).append((p, float(aciertos[k])))
+            previos = df.iloc[:int(grupo.index[0])]
+            cs = conteos(estado, previos, h, a, fecha, half_life)
+            for k, c in cs.items():
+                col = {"Córners": ("HC", "AC"), "Tiros a puerta": ("HST", "AST"),
+                       "Amarillas": ("HY", "AY"), "Faltas": ("HF", "AF")}[k.split("|")[0]]
+                if pd.isna(r[col[0]]) or pd.isna(r[col[1]]):
+                    continue
+                total = r[col[0]] + r[col[1]]
+                y = total > c["linea"] if c["mas"] else total < c["linea"]
+                registros.setdefault(k, []).append((c["prob"], float(y)))
+        for r in grupo.to_dict("records"):
+            estado.update(r)
+    return {k: np.asarray(v, float) for k, v in registros.items()}
+
+
+def seleccionar(candidatos_actuales, evidencia, max_picks=3, minimo=80, M=None):
+    """Admite cero opciones. La evidencia es histórica por mercado y liga."""
+    if max_picks <= 0:
+        return []
+    elegibles = []
+    for clave, c in candidatos_actuales.items():
+        datos = evidencia.get(clave)
+        if datos is None or len(datos) < minimo:
+            continue
+        p, y = datos[:, 0], datos[:, 1]
+        brier = float(np.mean((p - y) ** 2))
+        base = float(np.mean((y - y.mean()) ** 2))
+        skill = 1 - brier / base if base > 0 else -1.0
+        prob = float(c["prob"])
+        muestras = np.asarray(c["muestras"], float)
+        if not np.isfinite(muestras).all() or not np.isfinite(prob):
+            continue
+        p10, p90 = np.percentile(muestras, [10, 90])
+        cerca = np.abs(p - prob) <= 0.12
+        n = int(cerca.sum())
+        if n < 20 or prob < 0.60 or p10 < 0.55 or skill < 0.02:
+            continue
+        observado = float(y[cerca].mean())
+        esperado = float(p[cerca].mean())
+        # Límite inferior de Wilson al 95% para la frecuencia observada local.
+        z = 1.96
+        inferior = (observado + z*z/(2*n) - z*math.sqrt(observado*(1-observado)/n + z*z/(4*n*n))) / (1 + z*z/n)
+        if abs(observado - esperado) > 0.12 or inferior < 0.50:
+            continue
+        elegibles.append({
+            "clave": clave, "Categoría": clave.split("|")[0], "Probabilidad": prob,
+            "P10": float(p10), "P90": float(p90), "N histórico": len(y),
+            "N comparable": n, "Frecuencia observada": observado, "Brier": brier,
+            "Habilidad Brier": skill, "Error calibración": abs(observado - esperado),
+            "_score": (0.45 * inferior + 0.25 * float(p10)
+                       + 0.20 * (1 - abs(observado - esperado)) + 0.10 * min(skill, 1)),
+        })
+    elegibles.sort(key=lambda x: x["_score"], reverse=True)
+    elegidos, familias = [], set()
+    mascaras = _eventos(*np.indices(M.shape)) if M is not None else {}
+    for c in elegibles:
+        if c["Categoría"] in familias:
+            continue
+        if c["clave"] in mascaras:
+            actual = mascaras[c["clave"]]
+            repetido = False
+            for previo in elegidos:
+                if previo["clave"] not in mascaras:
+                    continue
+                otra = mascaras[previo["clave"]]
+                union = float(M[actual | otra].sum())
+                if union > 0 and float(M[actual & otra].sum()) / union >= 0.85:
+                    repetido = True
+                    break
+            if repetido:
+                continue
+        familias.add(c["Categoría"])
+        elegidos.append(c)
+        if len(elegidos) >= max_picks:
+            break
+    return elegidos
