@@ -37,6 +37,9 @@ if (not hasattr(ft.Estado, "resumen_xg")
     for _mod in (_cfg, _elo, db, data_bot, ft, md, bt):
         importlib.reload(_mod)
 
+if not callable(getattr(rm, "semaforo", None)):
+    importlib.reload(rm)
+
 # Streamlit puede conservar el módulo importado después de actualizar app.py.
 if (getattr(cuotas_auto, "VERSION_CUOTAS", 0) < 3
         or not all(callable(getattr(cuotas_auto, nombre, None))
@@ -892,15 +895,14 @@ with tab1:
 
         # ---- Resumen de mercados individuales ----
         st.markdown("#### Resumen: Mercados individuales")
-        if copa_domestica:
-            st.warning("La evidencia histórica procede de la liga de cada equipo. "
-                       "La calibración específica de esta copa aún no está validada.")
-        st.caption("Hasta tres opciones individuales con cuota del proveedor, historial fuera de muestra "
-                   "y valor esperado prudente. La disponibilidad local puede variar.")
-        with st.expander("Cómo se eligen los mercados"):
-            st.write("Se exige cuota confirmada y reciente, al menos 80 casos históricos y 20 comparables, "
-                     "mejora Brier de 2% y EV prudente por encima del umbral. El EV prudente reduce la "
-                     "probabilidad según sensibilidad y calibración histórica. Los filtros son exploratorios.")
+        st.caption("Semáforo de opciones individuales con cuotas recientes. "
+                   "Los colores expresan el respaldo del análisis, sin garantizar aciertos.")
+        with st.expander("Cómo interpretar el semáforo"):
+            st.write("🟢 Verde · Cumple los filtros de precio, valor prudente y validación histórica.")
+            st.write("🟡 Amarillo · Opción para revisar. El modelo ve valor estimado, "
+                     "pero falta respaldo suficiente para una recomendación verde.")
+            st.write("🔴 Rojo · Evitar. El precio, la probabilidad o la sensibilidad "
+                     "no cumplen los criterios orientativos.")
         cuotas_validas, avisos_cuotas = rm.validar_cotizaciones(
             cotizaciones, home, away, fecha.date(), datetime.now().astimezone(), edad_max
         )
@@ -909,89 +911,72 @@ with tab1:
         elif cuotas_validas:
             st.caption(f"PropLine entregó {len(cotizaciones)} precios compatibles; "
                        f"{len(cuotas_validas)} mercados superaron el filtro de antigüedad.")
-        if copa_domestica and cross and cuotas_validas:
-            probabilidades = rm.probabilidades_marcador(M)
-            comparacion = []
-            for clave, precio in cuotas_validas.items():
-                prob = probabilidades.get(clave)
-                cuota = precio["cuota"]
-                if prob is None or not cuota_min <= cuota <= cuota_max:
-                    continue
-                comparacion.append({
-                    "Mercado": rm.etiqueta_mercado(clave, home, away), "Casa": precio["casa"],
-                    "Cuota": cuota, "Prob. modelo %": round(prob * 100, 1),
-                    "EV modelo %": round((prob * cuota - 1) * 100, 1),
-                })
-            if comparacion:
-                st.markdown("#### Comparación orientativa de cuotas")
-                st.caption("Estimaciones de goles y resultado para el cruce de categorías. "
-                           "La fuerza relativa es supuesta y falta validación histórica de la copa.")
-                st.dataframe(pd.DataFrame(comparacion).sort_values("EV modelo %", ascending=False).head(8),
-                             hide_index=True, width="stretch")
         if avisos_cuotas:
             st.warning(f"Se descartaron {len(avisos_cuotas)} cuotas. Motivos: "
                        + "; ".join(sorted(set(avisos_cuotas))))
+        contexto_validado = not (copa_domestica or cross or escenario or contexto_manual
+                                 or arbitro_sel != "Promedio de la liga (sin especificar)")
         if cuota_max < cuota_min:
             st.warning("La cuota máxima debe ser igual o superior a la mínima.")
         elif not cuotas_validas:
-            st.info("No hay cuotas recientes identificadas para este partido. No se generan recomendaciones sin precio.")
-        elif cross or escenario or contexto_manual or arbitro_sel != "Promedio de la liga (sin especificar)":
-            st.info("Este escenario incluye ajustes o cruces sin validación histórica equivalente. "
-                    "No se muestran recomendaciones respaldadas.")
+            st.info("Sin semáforo de precios. No hay cuotas recientes identificadas para este partido.")
         else:
-            candidatos_res = rm.candidatos(M, s_matrices, est_h, dh, home, away, fecha, half_life, mult_tot)
-            codigo_res = "FIFA" if es_modo_fifa else fuentes_modelo[lig_h]["codigo"]
-            evidencia = evaluar_resumen(codigo_res, half_life, w_dc, corte_pred.isoformat())
-            elegidos = rm.seleccionar(candidatos_res, evidencia, max_picks=3, M=M,
-                                      cuotas=cuotas_validas, cuota_min=cuota_min,
-                                      cuota_max=cuota_max, ev_min=ev_min)
-            with st.expander("Auditar cuotas y descartes", expanded=not bool(elegidos)):
-                diagnosticos = []
-                for clave, precio in cuotas_validas.items():
-                    d = rm.evaluar_cotizada(clave, candidatos_res.get(clave), evidencia.get(clave), precio,
-                                            cuota_min=cuota_min, cuota_max=cuota_max, ev_min=ev_min)
-                    diagnosticos.append({
-                        "Mercado": rm.etiqueta_mercado(clave, home, away), "Casa": precio["casa"],
-                        "Cuota": precio["cuota"], "Capturada": precio["capturada_en"],
-                        "Prob. modelo %": round(d["Probabilidad"] * 100, 1) if "Probabilidad" in d else None,
-                        "Prob. implícita %": round(100 / precio["cuota"], 1),
-                        "EV modelo %": round(d["EV modelo"] * 100, 1) if "EV modelo" in d else None,
-                        "EV prudente %": round(d["EV prudente"] * 100, 1) if "EV prudente" in d else None,
-                        "Casos comparables": d.get("N comparable"),
-                        "Mejora Brier %": round(d["Habilidad Brier"] * 100, 1) if "Habilidad Brier" in d else None,
-                        "Evaluación": d["Motivo"],
-                    })
-                tabla_diagnosticos = pd.DataFrame(diagnosticos)
-                if not tabla_diagnosticos.empty:
-                    tabla_diagnosticos = tabla_diagnosticos.sort_values("EV modelo %", ascending=False, na_position="last")
-                    st.dataframe(tabla_diagnosticos, width="stretch", hide_index=True)
-
-            if elegidos:
-                for col, pick in zip(st.columns(len(elegidos)), elegidos):
-                    col.metric(rm.etiqueta_mercado(pick["clave"], home, away), f"Cuota {pick['Cuota']:.2f}")
-                    col.caption(f"{pick['Casa']} · EV prudente {pick['EV prudente'] * 100:+.1f}% "
-                                f"· n={pick['N comparable']}")
-                st.dataframe(pd.DataFrame([{
-                    "Mercado": rm.etiqueta_mercado(p["clave"], home, away),
-                    "Casa": p["Casa"], "Cuota ofrecida": p["Cuota"], "Capturada": p["Capturada"],
-                    "Probabilidad estimada %": round(p["Probabilidad"] * 100, 1),
-                    "Probabilidad implícita %": round(p["Prob. implícita"] * 100, 1),
-                    "Probabilidad prudente %": round(p["Prob. prudente"] * 100, 1),
-                    "EV estimado %": round(p["EV modelo"] * 100, 1),
-                    "EV prudente %": round(p["EV prudente"] * 100, 1),
-                    "Sensibilidad P10–P90": f"{p['P10'] * 100:.0f}–{p['P90'] * 100:.0f}%",
-                    "Frecuencia histórica comparable %": round(p["Frecuencia observada"] * 100, 1),
-                    "Casos comparables": p["N comparable"], "Casos evaluados": p["N histórico"],
-                    "Mejora Brier vs frecuencia base %": round(p["Habilidad Brier"] * 100, 1),
-                } for p in elegidos]).set_index("Mercado"), width="stretch")
+            if cross or escenario or contexto_manual or arbitro_sel != "Promedio de la liga (sin especificar)":
+                # Los conteos no se trasladan a cruces o escenarios manuales sin validar.
+                marcador = rm.probabilidades_marcador(M)
+                muestras_marcador = [rm.probabilidades_marcador(m) for m in s_matrices]
+                candidatos_res = {k: {"prob": v, "muestras": [m[k] for m in muestras_marcador]}
+                                  for k, v in marcador.items()}
+                evidencia = {}
             else:
-                if diagnosticos:
-                    motivos = pd.Series([d["Evaluación"] for d in diagnosticos]).value_counts()
-                    st.caption("Motivos de descarte · " + " · ".join(f"{k} ({v})" for k, v in motivos.items()))
-                st.info("Ninguna cuota confirmada cumple todos los filtros de precio, valor y respaldo histórico. "
-                        "No hay recomendación para este partido con los precios recibidos.")
-            st.caption("El respaldo histórico es limitado y no garantiza aciertos ni rentabilidad. "
-                       "Los mercados de conteos requieren estadísticas observadas suficientes.")
+                candidatos_res = rm.candidatos(M, s_matrices, est_h, dh, home, away, fecha, half_life, mult_tot)
+                codigo_res = "FIFA" if es_modo_fifa else fuentes_modelo[lig_h]["codigo"]
+                evidencia = evaluar_resumen(codigo_res, half_life, w_dc, corte_pred.isoformat())
+            opciones, diagnosticos = rm.semaforo(
+                candidatos_res, evidencia, cuotas_validas, M=M, cuota_min=cuota_min,
+                cuota_max=cuota_max, ev_min=ev_min, contexto_validado=contexto_validado
+            )
+            if not opciones:
+                st.info("Hay cuotas, pero faltan estimaciones compatibles para sus mercados.")
+            else:
+                iconos = {"Verde": "🟢", "Amarillo": "🟡", "Rojo": "🔴"}
+                mensajes = {"Verde": "Cumple los filtros históricos y de precio.",
+                            "Amarillo": "Revisar con cautela. Respaldo insuficiente para verde.",
+                            "Rojo": "Evitar apostar con esta evaluación."}
+                for p in opciones:
+                    luz = p["Luz"]
+                    st.markdown(f"### {iconos[luz]} {luz} · {rm.etiqueta_mercado(p['clave'], home, away)}")
+                    st.write(mensajes[luz])
+                    c1, c2, c3 = st.columns(3)
+                    c1.metric("Cuota", f"{p['Cuota']:.2f}")
+                    c2.metric("Prob. modelo", f"{p['Probabilidad'] * 100:.1f}%")
+                    c3.metric("Prob. implícita", f"{p['Prob. implícita'] * 100:.1f}%")
+                    st.caption(f"{p['Casa']} · Actualización {p['Capturada']} · "
+                               f"EV estimado {p['EV modelo'] * 100:+.1f}% · "
+                               f"Sensibilidad P10–P90 {p['P10'] * 100:.0f}–{p['P90'] * 100:.0f}%")
+                    if "EV prudente" in p:
+                        st.caption(f"EV prudente {p['EV prudente'] * 100:+.1f}% · "
+                                   f"Casos comparables {p['N comparable']}")
+                    if luz != "Verde":
+                        st.caption(f"Motivo · {p['Motivo luz']}")
+                        if luz == "Amarillo" and contexto_validado:
+                            st.caption(f"Validación histórica · {p.get('Motivo', 'Sin respaldo')}.")
+            if diagnosticos:
+                with st.expander("Auditar cuotas y descartes"):
+                    tabla = pd.DataFrame([{
+                        "Luz": d["Luz"], "Mercado": rm.etiqueta_mercado(d["clave"], home, away),
+                        "Casa": d["Casa"], "Cuota": d["Cuota"], "Actualización": d["Capturada"],
+                        "Prob. modelo %": round(d["Probabilidad"] * 100, 1),
+                        "Prob. implícita %": round(d["Prob. implícita"] * 100, 1),
+                        "EV modelo %": round(d["EV modelo"] * 100, 1),
+                        "EV prudente %": round(d["EV prudente"] * 100, 1) if "EV prudente" in d else None,
+                        "Evaluación": d["Motivo luz"],
+                        "Validación histórica": d["Motivo"],
+                    } for d in diagnosticos])
+                    st.dataframe(tabla.sort_values("EV modelo %", ascending=False),
+                                 width="stretch", hide_index=True)
+            st.caption("Las probabilidades y el valor esperado son estimaciones. "
+                       "Las cuotas pueden cambiar y ningún color garantiza ganancias.")
 
 # --------------------------------- RANKING ------------------------------------
 with tab2:

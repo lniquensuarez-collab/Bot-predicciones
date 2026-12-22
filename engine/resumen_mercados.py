@@ -281,3 +281,61 @@ def seleccionar(candidatos_actuales, evidencia, max_picks=3, minimo=80, M=None,
         if len(elegidos) >= max_picks:
             break
     return elegidos
+
+def semaforo(candidatos_actuales, evidencia, cuotas, M=None, cuota_min=1.30,
+             cuota_max=3.50, ev_min=0.03, contexto_validado=True):
+    """Devuelve opciones respaldadas o una alternativa orientativa claramente clasificada."""
+    diagnosticos = []
+    for clave, precio in (cuotas or {}).items():
+        c = candidatos_actuales.get(clave)
+        if not c:
+            continue
+        prob = float(c["prob"])
+        muestras = np.asarray(c.get("muestras", []), dtype=float)
+        cuota = float(precio["cuota"])
+        if (not np.isfinite(prob) or not 0 <= prob <= 1 or not np.isfinite(cuota)
+                or cuota <= 1 or muestras.size == 0 or not np.isfinite(muestras).all()
+                or np.any((muestras < 0) | (muestras > 1))):
+            continue
+        d = evaluar_cotizada(clave, c, evidencia.get(clave), precio,
+                             cuota_min=cuota_min, cuota_max=cuota_max, ev_min=ev_min)
+        p10, p90 = np.percentile(muestras, [10, 90])
+        ev = prob * cuota - 1
+        rango = cuota_min <= cuota <= cuota_max
+        diferencia = prob - 1 / cuota
+        if contexto_validado and d["Motivo"] == "Cumple filtros":
+            luz, motivo_luz = "Verde", "Cumple filtros históricos y de precio"
+        elif rango and prob >= 0.45 and p10 >= 0.45 and ev >= ev_min and diferencia <= 0.20:
+            luz = "Amarillo"
+            motivo_luz = d["Motivo"] if contexto_validado else "Contexto sin validación histórica equivalente"
+        else:
+            luz = "Rojo"
+            if not rango:
+                motivo_luz = "Cuota fuera del rango configurado"
+            elif prob < 0.45 or p10 < 0.45:
+                motivo_luz = "Probabilidad o sensibilidad inferior al 45%"
+            elif diferencia > 0.20:
+                motivo_luz = "Diferencia excesiva entre modelo y cuota"
+            else:
+                motivo_luz = "Valor esperado estimado inferior al mínimo"
+        diagnosticos.append({**d, "clave": clave, "Cuota": cuota, "Casa": precio["casa"],
+                             "Capturada": precio["capturada_en"], "Probabilidad": prob,
+                             "Prob. implícita": 1 / cuota, "EV modelo": ev,
+                             "P10": float(p10), "P90": float(p90), "Luz": luz, "Motivo luz": motivo_luz,
+                             "En rango": rango, "Diferencia": diferencia})
+    if not diagnosticos:
+        return [], []
+    por_clave = {d["clave"]: d for d in diagnosticos}
+    if contexto_validado:
+        precios_validos = {k: cuotas[k] for k in por_clave}
+        verdes = seleccionar(candidatos_actuales, evidencia, max_picks=3, M=M, cuotas=precios_validos,
+                            cuota_min=cuota_min, cuota_max=cuota_max, ev_min=ev_min)
+        if verdes:
+            return [por_clave[d["clave"]] for d in verdes], diagnosticos
+    # Una alternativa amarilla o roja sirve para explicar el análisis, sin recomendar apostar.
+    prioridad = {"Verde": 2, "Amarillo": 1, "Rojo": 0}
+    mejor = max(diagnosticos, key=lambda d: (
+        prioridad[d["Luz"]], d["En rango"], d["Diferencia"] <= 0.20,
+        min(d["Probabilidad"], d["P10"]) * d["Cuota"] - 1,
+    ))
+    return [mejor], diagnosticos

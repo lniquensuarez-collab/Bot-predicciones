@@ -39,7 +39,9 @@ hándicaps de medio gol y conteos disponibles de córners, tiros, amarillas y fa
 combinadas en ese apartado. Reserva aproximadamente los últimos 180 partidos de cada competición
 para evaluar modelos entrenados con el tramo anterior. Exige al menos 80 observaciones por
 mercado, 20 con probabilidades próximas, mejora Brier frente a la frecuencia base y calibración
-local razonable. Puede mostrar cero opciones. Los umbrales son heurísticos y el análisis de muchos
+local razonable para luz verde. Si no hay verdes, el semáforo muestra una opción amarilla
+para revisar o una roja para evitar, siempre que exista una cuota reciente y un modelo compatible.
+Los umbrales son heurísticos y el análisis de muchos
 mercados aumenta el riesgo de seleccionar resultados debidos al azar. Los cruces entre ligas y
 los escenarios manuales quedan sin recomendaciones respaldadas.
 
@@ -80,7 +82,9 @@ incluir rojas. Algunas competiciones, entre ellas Liga 1 Perú, pueden carecer d
 Los cruces entre ligas y los escenarios manuales siguen sin recomendaciones respaldadas.
 
 Los filtros por defecto aceptan cuotas de 1.30 a 3.50 con antigüedad máxima de 30 minutos y
-EV prudente de al menos 3%. Son configurables y heurísticos. Puede no haber recomendaciones.
+EV prudente de al menos 3% para luz verde. Son configurables y heurísticos.
+La luz amarilla indica una opción sin suficiente respaldo y la roja indica evitarla.
+Sin cuotas recientes o estimaciones compatibles no se muestra una opción.
 La integración requiere una clave real para comprobar las cuotas en vivo. Los datos históricos
 del backtest no se consideran ofertas actuales.
 
