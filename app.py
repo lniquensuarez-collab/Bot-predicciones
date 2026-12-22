@@ -18,6 +18,7 @@ from engine import backtest as bt
 from engine import resumen_mercados as rm
 from engine import data_bot, db
 from engine import cuotas_automaticas as cuotas_auto
+from engine import copas_domesticas as copas
 from engine import features as ft
 from engine import models as md
 
@@ -35,6 +36,12 @@ if (not hasattr(ft.Estado, "resumen_xg")
         or not hasattr(data_bot, "ingestar_selecciones_fifa")):
     for _mod in (_cfg, _elo, db, data_bot, ft, md, bt):
         importlib.reload(_mod)
+
+# Streamlit puede conservar el módulo importado después de actualizar app.py.
+if (getattr(cuotas_auto, "VERSION_CUOTAS", 0) < 3
+        or not all(callable(getattr(cuotas_auto, nombre, None))
+                   for nombre in ("partidos_fecha", "fechas_disponibles", "equipo_historico"))):
+    importlib.reload(cuotas_auto)
 
 from engine.config import (
     COMPETENCIAS_FIFA,
@@ -87,6 +94,11 @@ def clave_propline_local():
         return str(st.secrets.get("PROPLINE_API_KEY", ""))
     except (FileNotFoundError, KeyError, AttributeError):
         return ""
+
+
+@st.cache_data(ttl=3600, max_entries=8, show_spinner="Consultando competiciones...")
+def catalogo_propline(api_key):
+    return cuotas_auto.consultar_deportes(api_key)
 
 
 @st.cache_data(ttl=120, max_entries=32, show_spinner="Consultando cuotas prepartido...")
@@ -233,6 +245,10 @@ P_main = preparar_liga(cod_activo_principal, half_life)
 
 # ------------------------------- PREDICCIÓN -----------------------------------
 with tab1:
+    copa_domestica = False
+    nombre_copa = None
+    fuentes_modelo = dict(LIGAS)
+    fuentes_copa = {}
     if es_modo_fifa:
         st.markdown("#### 🌎 Modo Selecciones Nacionales FIFA")
         cf1, cf2 = st.columns(2)
@@ -261,9 +277,17 @@ with tab1:
     else:
         torneo_partido = None
         fase_partido = "Grupos"
-        cruzado = st.checkbox("🌍 Partido europeo entre ligas distintas (Champions / Europa / Conference League)")
-        neutral = st.checkbox("Cancha neutral (ej. una final)", value=False)
-
+        codigo_base = LIGAS[liga_principal]["codigo"]
+        opciones_copa = copas.COPAS.get(codigo_base, {})
+        copa_domestica = st.checkbox("Copa o supercopa nacional", value=False, disabled=not bool(opciones_copa))
+        if copa_domestica:
+            nombre_copa = st.selectbox("Competición nacional", list(opciones_copa),
+                                      key=f"copa_{codigo_base}")
+        cruzado = False if copa_domestica else st.checkbox(
+            "🌍 Partido europeo entre ligas distintas (Champions / Europa / Conference League)")
+        neutral = st.checkbox("Cancha neutral (ej. una final)",
+                              value=bool(nombre_copa and ("super" in nombre_copa.lower()
+                                                         or "shield" in nombre_copa.lower())))
         if cruzado:
             l1, l2 = st.columns(2)
             lig_h = l1.selectbox("Liga del local", LIGAS_EU, index=0, key="lig_h")
@@ -284,19 +308,153 @@ with tab1:
             st.stop()
         cross = cruzado and lig_h != lig_a
 
-        with db.sesion() as con:
-            eq_h = data_bot.obtener_equipos_vigentes(con, LIGAS[lig_h]["codigo"])
-            eq_a = data_bot.obtener_equipos_vigentes(con, LIGAS[lig_a]["codigo"])
+        if copa_domestica:
+            fuentes_copa = copas.fuentes_pais(codigo_base)
+            nombres_fuente = {cfg["codigo"]: n for n, cfg in LIGAS.items()}
+            for cod, cfg in fuentes_copa.items():
+                if cod not in nombres_fuente:
+                    nombres_fuente[cod] = cod
+                    fuentes_modelo[cod] = cfg
+            fuerza = {nombres_fuente[cod]: cfg["fuerza"] for cod, cfg in fuentes_copa.items()}
+            with st.expander("Fuerza relativa de las categorías"):
+                st.caption("Ajustes aproximados en puntos Elo. La diferencia influye en cruces de divisiones.")
+                for cod, cfg in fuentes_copa.items():
+                    nombre_fuente = nombres_fuente[cod]
+                    fuerza[nombre_fuente] = st.slider(
+                        cfg.get("nombre", nombre_fuente), -650, 150, int(cfg["fuerza"]),
+                        step=5, key=f"copa_fuerza_{codigo_base}_{cod}")
+            st.caption("Las copas se buscan en PropLine. Las estimaciones usan historiales de liga; "
+                       "las diferencias entre categorías son supuestos aproximados.")
+            faltantes = []
+            with db.sesion() as con:
+                equipos_por_fuente = {cod: data_bot.obtener_equipos_vigentes(con, cod) for cod in fuentes_copa}
+            faltantes = [cod for cod, cfg in fuentes_copa.items()
+                         if not equipos_por_fuente[cod] and cfg.get("fuente") == "csv"]
+            if faltantes and st.button("Descargar historiales auxiliares para copas"):
+                with db.sesion() as con:
+                    ejecutar(data_bot.ingestar_ligas, con, faltantes, catalogo=fuentes_copa)
+                st.rerun()
+            eq_h = eq_a = sorted({e for equipos in equipos_por_fuente.values() for e in equipos})
+        else:
+            with db.sesion() as con:
+                eq_h = data_bot.obtener_equipos_vigentes(con, LIGAS[lig_h]["codigo"])
+                eq_a = data_bot.obtener_equipos_vigentes(con, LIGAS[lig_a]["codigo"])
 
-    c1, c2 = st.columns(2)
-    home = c1.selectbox("🏠 Local:", eq_h, index=0)
-    away = c2.selectbox("✈️ Visita:", eq_a, index=min(1, len(eq_a) - 1) if eq_a else 0)
+    with st.expander("Cuotas automáticas y filtros"):
+        st.caption("Al calcular, se consultan las casas y mercados disponibles en PropLine. "
+                   "La clave se configura localmente mediante Streamlit o PROPLINE_API_KEY.")
+        clave_servidor = clave_propline_local()
+        if clave_servidor:
+            api_key = clave_servidor
+            st.caption("PropLine configurado en el servidor.")
+        else:
+            api_key = st.text_input("Clave de PropLine para esta sesión",
+                                    type="password", key="propline_key") or ""
+        st.markdown("[Crear clave gratuita](https://prop-line.com/)")
+        casas = st.text_input("Casas admitidas (identificadores separados por coma)",
+                              value=cuotas_auto.CASAS_PREDETERMINADAS, key="casas_auto") or cuotas_auto.CASAS_PREDETERMINADAS
+        cmin, cmax, cev = st.columns(3)
+        cuota_min = cmin.number_input("Cuota mínima", 1.01, 20.0, 1.30, step=0.05)
+        cuota_max = cmax.number_input("Cuota máxima", 1.01, 100.0, 3.50, step=0.25)
+        ev_min = cev.number_input("EV prudente mínimo (%)", 0.0, 50.0, 3.0, step=0.5) / 100
+        edad_max = st.number_input("Antigüedad máxima de cuota (minutos)", 1, 180, 30)
+        sport_override = st.text_input("Identificador PropLine de competición (opcional)",
+                                       key="sport_override") or ""
+        st.caption("Usa el identificador opcional solo si corresponde exactamente a la competición. "
+                   "La cobertura depende del proveedor y de las casas elegidas.")
+
+
     fecha = pd.Timestamp(st.date_input("📅 Fecha del partido", value=date.today()))
+    aviso_copa = None
+    if copa_domestica:
+        deportes, aviso_copa = (catalogo_propline(api_key) if api_key else
+                                ([], "Configura la clave gratuita de PropLine."))
+        sport_key = copas.resolver_copa(codigo_base, nombre_copa, deportes)
+        if not sport_key and not aviso_copa:
+            aviso_copa = f"PropLine no lista {nombre_copa} en su catálogo actual."
+    else:
+        sport_key = (cuotas_auto.FIFA_KEYS.get(cfg_tf.get("slug")) if es_modo_fifa
+                     else cuotas_auto.SPORT_KEYS.get(LIGAS[lig_h]["codigo"]))
+        sport_key = sport_override.strip() or sport_key
+    eventos, aviso_proveedor, evento_elegido = [], aviso_copa, None
+    ahora_fixtures = datetime.now().astimezone()
+    if aviso_proveedor:
+        pass
+    elif cross:
+        aviso_proveedor = "Los cruces entre ligas requieren una competición específica y validación propia."
+    elif not sport_key:
+        aviso_proveedor = "No hay una competición PropLine asociada a este modo."
+    elif not api_key:
+        aviso_proveedor = "Configura la clave gratuita en «Cuotas automáticas y filtros»."
+    else:
+        eventos, aviso_proveedor = obtener_cuotas_automaticas(sport_key, api_key)
+
+    partidos_dia = cuotas_auto.partidos_fecha(eventos, fecha.date(), ahora_fixtures)
+    modo_copa_sin_cuotas = False
+    if copa_domestica and not partidos_dia:
+        modo_copa_sin_cuotas = st.checkbox("Analizar una copa sin cuotas de PropLine", value=False,
+                                          key=f"copa_sin_cuotas_{codigo_base}_{nombre_copa}")
+        if modo_copa_sin_cuotas:
+            st.caption("Selecciona los equipos del encuentro. Esta estimación usa sus historiales de liga "
+                       "y no genera recomendaciones con cuota.")
+    if partidos_dia:
+        def etiqueta_fixture(i):
+            e = partidos_dia[i]
+            hora = cuotas_auto._fecha(e["commence_time"]).astimezone(ahora_fixtures.tzinfo)
+            return f"{hora:%H:%M} · {e['home_team']} vs {e['away_team']}"
+        indice = st.selectbox("⚽ Partido disponible en PropLine", list(range(len(partidos_dia))),
+                              format_func=etiqueta_fixture, key=f"fixture_{sport_key}_{fecha.date()}")
+        evento_elegido = partidos_dia[indice]
+        home = cuotas_auto.equipo_historico(evento_elegido["home_team"], eq_h)
+        away = cuotas_auto.equipo_historico(evento_elegido["away_team"], eq_a)
+        c1, c2 = st.columns(2)
+        if home is None:
+            home = c1.selectbox("Vincular local al historial", ["— Selecciona el equipo —"] + list(eq_h),
+                                key=f"vinc_h_{sport_key}_{fecha.date()}_{evento_elegido['home_team']}")
+            if home == "— Selecciona el equipo —":
+                home = None
+        else:
+            c1.caption(f"Local en historial · {home}")
+        if away is None:
+            away = c2.selectbox("Vincular visita al historial", ["— Selecciona el equipo —"] + list(eq_a),
+                                key=f"vinc_a_{sport_key}_{fecha.date()}_{evento_elegido['away_team']}")
+            if away == "— Selecciona el equipo —":
+                away = None
+        else:
+            c2.caption(f"Visita en historial · {away}")
+    else:
+        if aviso_proveedor:
+            st.info(aviso_proveedor)
+        elif sport_key:
+            fechas_prop = cuotas_auto.fechas_disponibles(eventos, ahora_fixtures)
+            detalle = ", ".join(d.strftime("%d/%m") for d in fechas_prop[:8]) or "ninguna"
+            st.info(f"PropLine no lista partidos prepartido para esta fecha. Fechas disponibles: {detalle}.")
+        if copa_domestica and not modo_copa_sin_cuotas:
+            home = away = None
+        else:
+            c1, c2 = st.columns(2)
+            home = c1.selectbox("🏠 Local:", eq_h, index=0)
+            away = c2.selectbox("✈️ Visita:", eq_a, index=min(1, len(eq_a) - 1) if eq_a else 0)
+    if copa_domestica and home and away:
+        with db.sesion() as con:
+            cod_h = copas.fuente_equipo(con, home, fuentes_copa)
+            cod_a = copas.fuente_equipo(con, away, fuentes_copa)
+        if cod_h and cod_a:
+            lig_h, lig_a = nombres_fuente[cod_h], nombres_fuente[cod_a]
+            P_h = preparar_liga(cod_h, half_life)
+            P_a = P_h if cod_h == cod_a else preparar_liga(cod_a, half_life)
+            cross = cod_h != cod_a
+            if P_h is None or P_a is None:
+                st.warning("Historial insuficiente para una categoría. Descarga sus datos antes de calcular.")
+                st.stop()
+        else:
+            st.warning("No se encontró el historial de ambos equipos.")
+            st.stop()
     # Una consulta histórica solo puede entrenarse con partidos anteriores al día elegido.
     corte_pred = min(fecha, pd.Timestamp(date.today()))
     if P_h["df"]["Date"].max() >= corte_pred or P_a["df"]["Date"].max() >= corte_pred:
-        P_h = preparar_liga("FIFA" if es_modo_fifa else LIGAS[lig_h]["codigo"], half_life, corte=corte_pred.isoformat())
-        P_a = P_h if lig_a == lig_h else preparar_liga(LIGAS[lig_a]["codigo"], half_life, corte=corte_pred.isoformat())
+        P_h = preparar_liga("FIFA" if es_modo_fifa else fuentes_modelo[lig_h]["codigo"], half_life, corte=corte_pred.isoformat())
+        P_a = P_h if lig_a == lig_h else preparar_liga(fuentes_modelo[lig_a]["codigo"], half_life, corte=corte_pred.isoformat())
         if P_h is None or P_a is None:
             st.warning("Historial anterior insuficiente para esa fecha.")
             st.stop()
@@ -318,47 +476,29 @@ with tab1:
     # Las cuotas 1X2 se obtienen del proveedor junto con el resto de mercados.
     o_h = o_d = o_a = 0.0
 
-    with st.expander("Cuotas automáticas y filtros"):
-        st.caption("Al calcular, se consultan las casas y mercados disponibles en PropLine. "
-                   "La clave se configura localmente mediante Streamlit o PROPLINE_API_KEY.")
-        api_key = st.text_input("Clave de PropLine", value=clave_propline_local(),
-                                type="password", key="propline_key") or ""
-        st.markdown("[Crear clave gratuita](https://prop-line.com/)")
-        casas = st.text_input("Casas admitidas (identificadores separados por coma)",
-                              value=cuotas_auto.CASAS_PREDETERMINADAS, key="casas_auto") or cuotas_auto.CASAS_PREDETERMINADAS
-        cmin, cmax, cev = st.columns(3)
-        cuota_min = cmin.number_input("Cuota mínima", 1.01, 20.0, 1.30, step=0.05)
-        cuota_max = cmax.number_input("Cuota máxima", 1.01, 100.0, 3.50, step=0.25)
-        ev_min = cev.number_input("EV prudente mínimo (%)", 0.0, 50.0, 3.0, step=0.5) / 100
-        edad_max = st.number_input("Antigüedad máxima de cuota (minutos)", 1, 180, 30)
-        sport_override = st.text_input("Identificador PropLine de competición (opcional)",
-                                       key="sport_override") or ""
-        st.caption("Usa el identificador opcional solo si corresponde exactamente a la competición. "
-                   "La cobertura depende del proveedor y de las casas elegidas.")
 
     cotizaciones = []
 
     if st.button("🚀 CALCULAR PARTIDO", width="stretch"):
-        if home == away and not cross:
+        if copa_domestica and evento_elegido is None and not modo_copa_sin_cuotas:
+            st.warning("Selecciona un encuentro de PropLine o activa el análisis sin cuotas.")
+            st.stop()
+        if home and home == away and not cross:
             st.error("⚠️ Selecciona equipos distintos.")
             st.stop()
-        # Consultar únicamente precios prepartido de la competición seleccionada.
-        sport_key = (cuotas_auto.FIFA_KEYS.get(cfg_tf.get("slug")) if es_modo_fifa
-                     else cuotas_auto.SPORT_KEYS.get(LIGAS[lig_h]["codigo"]))
-        sport_key = sport_override.strip() or sport_key
-        aviso_proveedor = None
-        if cross:
-            aviso_proveedor = "Los cruces entre ligas requieren una competición específica y validación propia."
-        elif not sport_key:
-            aviso_proveedor = "No hay una competición PropLine asociada a este modo."
-        elif not api_key:
-            aviso_proveedor = "Configura la clave gratuita en «Cuotas automáticas y filtros»."
-        else:
-            eventos, aviso_proveedor = obtener_cuotas_automaticas(sport_key, api_key)
-            if not aviso_proveedor:
-                cotizaciones, aviso_proveedor = cuotas_auto.extraer_cuotas(
-                    eventos, home, away, fecha.date(), datetime.now().astimezone(), casas
-                )
+        if not home or not away:
+            st.error("Vincula ambos equipos al historial antes de calcular.")
+            st.stop()
+        if evento_elegido is not None:
+            # La identidad del evento elegido conserva el orden local y visita.
+            cotizaciones, aviso_proveedor = cuotas_auto.extraer_cuotas(
+                [evento_elegido], evento_elegido["home_team"], evento_elegido["away_team"],
+                fecha.date(), datetime.now().astimezone(), casas
+            )
+            for registro in cotizaciones:
+                registro["local"], registro["visita"] = home, away
+        elif not aviso_proveedor:
+            aviso_proveedor = "No hay un evento de PropLine seleccionado para esta fecha."
 
         # Para la referencia 1X2 se exige una misma casa con los tres precios.
         ahora_cuotas = datetime.now().astimezone()
@@ -752,6 +892,9 @@ with tab1:
 
         # ---- Resumen de mercados individuales ----
         st.markdown("#### Resumen: Mercados individuales")
+        if copa_domestica:
+            st.warning("La evidencia histórica procede de la liga de cada equipo. "
+                       "La calibración específica de esta copa aún no está validada.")
         st.caption("Hasta tres opciones individuales con cuota del proveedor, historial fuera de muestra "
                    "y valor esperado prudente. La disponibilidad local puede variar.")
         with st.expander("Cómo se eligen los mercados"):
@@ -766,6 +909,25 @@ with tab1:
         elif cuotas_validas:
             st.caption(f"PropLine entregó {len(cotizaciones)} precios compatibles; "
                        f"{len(cuotas_validas)} mercados superaron el filtro de antigüedad.")
+        if copa_domestica and cross and cuotas_validas:
+            probabilidades = rm.probabilidades_marcador(M)
+            comparacion = []
+            for clave, precio in cuotas_validas.items():
+                prob = probabilidades.get(clave)
+                cuota = precio["cuota"]
+                if prob is None or not cuota_min <= cuota <= cuota_max:
+                    continue
+                comparacion.append({
+                    "Mercado": rm.etiqueta_mercado(clave, home, away), "Casa": precio["casa"],
+                    "Cuota": cuota, "Prob. modelo %": round(prob * 100, 1),
+                    "EV modelo %": round((prob * cuota - 1) * 100, 1),
+                })
+            if comparacion:
+                st.markdown("#### Comparación orientativa de cuotas")
+                st.caption("Estimaciones de goles y resultado para el cruce de categorías. "
+                           "La fuerza relativa es supuesta y falta validación histórica de la copa.")
+                st.dataframe(pd.DataFrame(comparacion).sort_values("EV modelo %", ascending=False).head(8),
+                             hide_index=True, width="stretch")
         if avisos_cuotas:
             st.warning(f"Se descartaron {len(avisos_cuotas)} cuotas. Motivos: "
                        + "; ".join(sorted(set(avisos_cuotas))))
@@ -778,12 +940,12 @@ with tab1:
                     "No se muestran recomendaciones respaldadas.")
         else:
             candidatos_res = rm.candidatos(M, s_matrices, est_h, dh, home, away, fecha, half_life, mult_tot)
-            codigo_res = "FIFA" if es_modo_fifa else LIGAS[lig_h]["codigo"]
+            codigo_res = "FIFA" if es_modo_fifa else fuentes_modelo[lig_h]["codigo"]
             evidencia = evaluar_resumen(codigo_res, half_life, w_dc, corte_pred.isoformat())
             elegidos = rm.seleccionar(candidatos_res, evidencia, max_picks=3, M=M,
                                       cuotas=cuotas_validas, cuota_min=cuota_min,
                                       cuota_max=cuota_max, ev_min=ev_min)
-            with st.expander("Auditar cuotas y descartes"):
+            with st.expander("Auditar cuotas y descartes", expanded=not bool(elegidos)):
                 diagnosticos = []
                 for clave, precio in cuotas_validas.items():
                     d = rm.evaluar_cotizada(clave, candidatos_res.get(clave), evidencia.get(clave), precio,
@@ -793,10 +955,16 @@ with tab1:
                         "Cuota": precio["cuota"], "Capturada": precio["capturada_en"],
                         "Prob. modelo %": round(d["Probabilidad"] * 100, 1) if "Probabilidad" in d else None,
                         "Prob. implícita %": round(100 / precio["cuota"], 1),
+                        "EV modelo %": round(d["EV modelo"] * 100, 1) if "EV modelo" in d else None,
                         "EV prudente %": round(d["EV prudente"] * 100, 1) if "EV prudente" in d else None,
+                        "Casos comparables": d.get("N comparable"),
+                        "Mejora Brier %": round(d["Habilidad Brier"] * 100, 1) if "Habilidad Brier" in d else None,
                         "Evaluación": d["Motivo"],
                     })
-                st.dataframe(pd.DataFrame(diagnosticos), width="stretch", hide_index=True)
+                tabla_diagnosticos = pd.DataFrame(diagnosticos)
+                if not tabla_diagnosticos.empty:
+                    tabla_diagnosticos = tabla_diagnosticos.sort_values("EV modelo %", ascending=False, na_position="last")
+                    st.dataframe(tabla_diagnosticos, width="stretch", hide_index=True)
 
             if elegidos:
                 for col, pick in zip(st.columns(len(elegidos)), elegidos):
@@ -817,6 +985,9 @@ with tab1:
                     "Mejora Brier vs frecuencia base %": round(p["Habilidad Brier"] * 100, 1),
                 } for p in elegidos]).set_index("Mercado"), width="stretch")
             else:
+                if diagnosticos:
+                    motivos = pd.Series([d["Evaluación"] for d in diagnosticos]).value_counts()
+                    st.caption("Motivos de descarte · " + " · ".join(f"{k} ({v})" for k, v in motivos.items()))
                 st.info("Ninguna cuota confirmada cumple todos los filtros de precio, valor y respaldo histórico. "
                         "No hay recomendación para este partido con los precios recibidos.")
             st.caption("El respaldo histórico es limitado y no garantiza aciertos ni rentabilidad. "
@@ -1082,12 +1253,19 @@ with tab3:
         df, feats = P_main["df"], P_main["feats"]
         st.write("En cada bloque el modelo se reentrena **solo con partidos anteriores** y predice el siguiente. "
                  "Se compara contra Elo, cuotas de mercado (si existen) y una línea base.")
-        max_t = max(100, min(800, len(df) - 300))
+        max_t = min(800, max(0, len(df) - 300))
+        max_t = (max_t // 20) * 20
         b1, b2 = st.columns(2)
-        n_test = b1.slider("Partidos de prueba", 100, max_t, min(380, max_t), step=20)
+        if max_t <= 100:
+            n_test = max_t
+            b1.caption(f"Partidos de prueba disponibles · {n_test}")
+            if max_t < 100:
+                st.info("Se requieren al menos 400 partidos para este backtest.")
+        else:
+            n_test = b1.slider("Partidos de prueba", 100, max_t, min(380, max_t), step=20)
         bloque = b2.slider("Reentrenar cada (días)", 7, 90, 21, step=7)
         clave = (liga_principal, half_life, w_dc, n_test, bloque, len(df))
-        if st.button("▶️ Ejecutar backtest", width="stretch"):
+        if st.button("▶️ Ejecutar backtest", width="stretch", disabled=max_t < 100):
             barra = st.progress(0.0)
             st.session_state["bt"] = (clave, bt.correr_backtest(df, feats, half_life, w_dc, n_test, bloque,
                                                                 progreso=barra.progress))

@@ -1,5 +1,7 @@
 # Ultimate AI V15
 
+[Acceso desde celular o iPad con GitHub y Streamlit Cloud](DESPLIEGUE_GITHUB.md)
+
 Aplicación experimental de análisis probabilístico de fútbol con Streamlit, SQLite y fuentes públicas. Las probabilidades son estimaciones. La rentabilidad con dinero real no está demostrada.
 
 ## Inicio
@@ -41,6 +43,18 @@ local razonable. Puede mostrar cero opciones. Los umbrales son heurísticos y el
 mercados aumenta el riesgo de seleccionar resultados debidos al azar. Los cruces entre ligas y
 los escenarios manuales quedan sin recomendaciones respaldadas.
 
+## Copas y supercopas nacionales
+
+En **Predicción**, selecciona la liga del país y activa **Copa o supercopa nacional**.
+Elige la competición y la fecha. PropLine se consulta con el identificador de esa copa.
+Cuando el proveedor no la incluye, puedes activar el análisis sin cuotas y seleccionar
+los equipos manualmente. Las supercopas pueden carecer de cobertura.
+
+Para cruces entre divisiones se utilizan los historiales disponibles de cada categoría.
+El botón de historiales auxiliares permite descargar categorías inferiores compatibles
+con Football Data. La fuerza relativa se ajusta como supuesto en puntos Elo. Las
+estimaciones usan datos de liga y carecen de validación específica de copa.
+
 ## Cuotas automáticas del resumen
 
 La aplicación consulta [PropLine](https://prop-line.com/docs) al pulsar **CALCULAR PARTIDO**.
@@ -50,6 +64,8 @@ La fuente requiere una clave gratuita. El proveedor anuncia 1.000 peticiones dia
 gratuito, sujeto a cambios. Crea la clave en [PropLine](https://prop-line.com/) y configúrala en
 `.streamlit/secrets.toml`, en **Cuotas automáticas y filtros** para la sesión, o mediante
 `PROPLINE_API_KEY` antes de iniciar Streamlit. No se requiere introducir cuotas ni subir archivos.
+
+Selecciona la fecha y luego el partido listado por PropLine. Si un nombre no coincide con el historial, la aplicación solicita vincular ese equipo. Cuando no hay encuentros para la fecha, muestra las fechas disponibles. El apartado de auditoría explica los descartes.
 
 Se consulta una vez por competición y se reutiliza la respuesta durante 120 segundos. El precio se
 convierte de formato americano a decimal. Se exige coincidencia de equipos, orden y fecha local,

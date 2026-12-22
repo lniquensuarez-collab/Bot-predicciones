@@ -219,8 +219,14 @@ def evaluar_cotizada(clave, c, datos, precio, minimo=80, cuota_min=1.30, cuota_m
     p10, p90 = np.percentile(muestras, [10, 90])
     cerca = np.abs(p - prob) <= 0.12
     n = int(cerca.sum())
-    if n < 20 or prob < 0.45 or p10 < 0.45 or skill < 0.02:
-        return {**fila, "Motivo": "Respaldo histórico o sensibilidad insuficiente"}
+    fila.update({"P10": float(p10), "P90": float(p90), "N histórico": len(y),
+                 "N comparable": n, "Brier": brier, "Habilidad Brier": skill})
+    if n < 20:
+        return {**fila, "Motivo": "Menos de 20 casos históricos comparables"}
+    if prob < 0.45 or p10 < 0.45:
+        return {**fila, "Motivo": "Probabilidad prudente inferior al 45%"}
+    if skill < 0.02:
+        return {**fila, "Motivo": "El modelo no supera la frecuencia base en Brier"}
     observado, esperado = float(y[cerca].mean()), float(p[cerca].mean())
     z = 1.96
     inferior = (observado + z*z/(2*n) - z*math.sqrt(observado*(1-observado)/n + z*z/(4*n*n))) / (1 + z*z/n)

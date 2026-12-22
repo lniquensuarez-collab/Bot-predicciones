@@ -344,12 +344,13 @@ def importar_archivo_usuario(con, contenido_bytes, nombre_archivo, codigo_liga):
     return n
 
 
-def ingestar_ligas(con, nombres, extra_temporadas=0, anios_xlsx=3, progreso=None):
+def ingestar_ligas(con, nombres, extra_temporadas=0, anios_xlsx=3, progreso=None, catalogo=None):
     """Descarga y guarda las ligas indicadas. extra_temporadas añade temporadas europeas anteriores
     (por defecto solo las 2 últimas, p. ej. 2526 y 2627). Devuelve (filas, avisos)."""
+    catalogo = LIGAS if catalogo is None else catalogo
     tareas = []
     for nombre in nombres:
-        cfg = LIGAS[nombre]
+        cfg = catalogo[nombre]
         if cfg["fuente"] == "csv":
             tareas += [(nombre, cfg, t) for t in temporadas_recientes(2 + extra_temporadas)]
         else:

@@ -28,6 +28,17 @@ class CuotasAutomaticasTest(unittest.TestCase):
         return ca.extraer_cuotas(eventos, "Man United", "Man City",
                                  self.ahora.date(), self.ahora, "betano")
 
+    def test_calendario_y_equivalencias(self):
+        self.assertEqual(ca.equipo_historico("Sporting CP", ["Sp Lisbon", "Benfica"]), "Sp Lisbon")
+        self.assertEqual(ca.equipo_historico("SC Braga", ["Sp Braga"]), "Sp Braga")
+        self.assertEqual(ca.equipo_historico("Estoril Praia", ["Estoril"]), "Estoril")
+        self.assertIsNone(ca.equipo_historico("Braga", ["Braga", "SC Braga"]))
+        self.assertEqual(len(ca.partidos_fecha([self.evento], self.ahora.date(), self.ahora)), 1)
+        self.assertEqual(ca.partidos_fecha([self.evento], (self.ahora + timedelta(days=1)).date(), self.ahora), [])
+        self.assertEqual(ca.fechas_disponibles([self.evento], self.ahora), [self.ahora.date()])
+        self.evento["live"] = True
+        self.assertEqual(ca.partidos_fecha([self.evento], self.ahora.date(), self.ahora), [])
+
     def test_mercados_y_conversion(self):
         filas, aviso = self.extraer([self.evento])
         self.assertIsNone(aviso)

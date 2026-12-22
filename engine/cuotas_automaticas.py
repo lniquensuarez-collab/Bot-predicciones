@@ -9,6 +9,7 @@ import requests
 from .resumen_mercados import catalogo_mercados
 from .data_bot import ALIAS_EQUIPOS
 
+VERSION_CUOTAS = 3
 BASE = "https://api.prop-line.com/v1"
 # Claves verificadas contra /v1/sports de PropLine.
 SPORT_KEYS = {
@@ -49,9 +50,56 @@ def _texto_base(s):
 _ALIAS = {_texto_base(k): _texto_base(v) for k, v in ALIAS_EQUIPOS.items()}
 
 
+# Equivalencias adicionales observadas entre PropLine y los historiales.
+_EQUIVALENCIAS = {
+    "estoril praia": "estoril", "sporting cp": "sp lisbon",
+    "sporting clube de portugal": "sp lisbon", "sporting lisbon": "sp lisbon",
+    "sc braga": "sp braga", "sporting braga": "sp braga", "braga": "sp braga",
+}
+
+
 def _normalizar(s):
     texto = _texto_base(s)
-    return _ALIAS.get(texto, texto)
+    texto = _ALIAS.get(texto, texto)
+    if texto in _EQUIVALENCIAS:
+        return _EQUIVALENCIAS[texto]
+    palabras = texto.split()
+    while len(palabras) > 1 and palabras[0] in ("fc", "cf", "afc", "sc", "ac", "rc", "ud"):
+        palabras.pop(0)
+    texto = " ".join(palabras)
+    return _EQUIVALENCIAS.get(texto, texto)
+
+
+def equipo_historico(nombre, equipos):
+    """Devuelve un equipo solo si la equivalencia es única."""
+    objetivo = _normalizar(nombre)
+    encontrados = [e for e in equipos if _normalizar(e) == objetivo]
+    return encontrados[0] if objetivo and len(encontrados) == 1 else None
+
+
+def partidos_fecha(eventos, fecha, ahora):
+    """Lista encuentros prepartido del día local solicitado."""
+    if not isinstance(eventos, list) or ahora.tzinfo is None:
+        return []
+    salida = []
+    for e in eventos:
+        if not isinstance(e, dict) or e.get("live") or e.get("is_outright"):
+            continue
+        inicio = _fecha(e.get("commence_time"))
+        if (inicio and inicio > ahora and inicio.astimezone(ahora.tzinfo).date() == fecha
+                and e.get("home_team") and e.get("away_team")):
+            salida.append(e)
+    return sorted(salida, key=lambda e: _fecha(e["commence_time"]))
+
+
+def fechas_disponibles(eventos, ahora):
+    fechas = set()
+    for e in eventos if isinstance(eventos, list) else []:
+        if isinstance(e, dict) and not e.get("live") and not e.get("is_outright"):
+            inicio = _fecha(e.get("commence_time"))
+            if inicio and inicio > ahora:
+                fechas.add(inicio.astimezone(ahora.tzinfo).date())
+    return sorted(fechas)
 
 
 def _decimal(outcome):
@@ -158,6 +206,21 @@ def extraer_cuotas(eventos, local, visita, fecha_partido, ahora, casas):
                           if isinstance(c, dict) and c.get("key")})
     detalle = ", ".join(disponibles[:25]) or "ninguna"
     return [], f"No hay mercados compatibles en las casas elegidas. Casas listadas por PropLine: {detalle}."
+
+
+def consultar_deportes(api_key):
+    """Catálogo de competiciones del proveedor."""
+    if not api_key:
+        return [], "Configura una clave gratuita de PropLine."
+    try:
+        r = requests.get(f"{BASE}/sports", headers={"X-API-Key": api_key},
+                         timeout=20, allow_redirects=False)
+        if not r.ok:
+            return [], f"No se pudo consultar el catálogo de PropLine (HTTP {r.status_code})."
+        datos = r.json()
+        return (datos, None) if isinstance(datos, list) else ([], "Catálogo de PropLine inválido.")
+    except (requests.RequestException, ValueError):
+        return [], "No se pudo conectar con el catálogo de PropLine."
 
 
 def consultar(sport_key, api_key):
